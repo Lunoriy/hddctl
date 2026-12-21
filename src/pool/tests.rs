@@ -9,6 +9,8 @@ struct Fixture {
     merge: Option<Merge>,
     ran: Vec<Action>,
     held: HashSet<String>,
+    busy: bool,
+    probed: std::cell::RefCell<Vec<String>>,
 }
 
 impl Host for Fixture {
@@ -25,6 +27,7 @@ impl Host for Fixture {
     }
 
     fn signatures(&self, block: &Block) -> Result<Vec<String>> {
+        self.probed.borrow_mut().push(block.number.clone());
         Ok(self
             .signatures
             .get(&block.number)
@@ -57,6 +60,10 @@ impl Host for Fixture {
             Action::RemoveMerge(target) => {
                 self.mounts.retain(|mount| mount.target != *target);
                 self.merge = None;
+            }
+            Action::Unmount(target) => {
+                ensure!(!self.busy, "mount busy");
+                self.mounts.retain(|mount| mount.target != *target);
             }
             Action::Idle(..) => {}
         }
@@ -127,7 +134,7 @@ fn prepares_only_confirmed_serial_then_mounts_and_merges() -> Result<()> {
         ..Fixture::default()
     };
 
-    let first = plan(&pool, &host)?;
+    let first = plan(&pool, &host, &HashSet::new())?;
     assert!(first.to_string().contains("d2 [SERIAL-2]: missing"));
     assert!(
         first
@@ -137,13 +144,13 @@ fn prepares_only_confirmed_serial_then_mounts_and_merges() -> Result<()> {
     assert!(first.apply(&pool, &mut host, &[]).is_err());
     assert!(host.ran.is_empty());
     assert!(
-        plan(&pool, &host)?
+        plan(&pool, &host, &HashSet::new())?
             .apply(&pool, &mut host, &["SERIAL-2".into()])
             .is_err()
     );
     assert!(host.ran.is_empty());
 
-    plan(&pool, &host)?.apply(&pool, &mut host, &["SERIAL-1".into()])?;
+    plan(&pool, &host, &HashSet::new())?.apply(&pool, &mut host, &["SERIAL-1".into()])?;
     assert!(matches!(
         host.ran.as_slice(),
         [
@@ -154,7 +161,7 @@ fn prepares_only_confirmed_serial_then_mounts_and_merges() -> Result<()> {
         ]
     ));
     assert_eq!(host.merge.as_ref().unwrap().branches, "/mnt/anime/d1=RW");
-    let again = plan(&pool, &host)?;
+    let again = plan(&pool, &host, &HashSet::new())?;
     assert!(again.to_string().contains("mounted, merged: yes"));
     assert!(matches!(again.actions.as_slice(), [Action::Idle(_, 180)]));
     again.apply(&pool, &mut host, &["SERIAL-1".into()])?;
@@ -175,13 +182,12 @@ fn adds_a_partitioned_drive_and_repairs_existing_merge_policy() -> Result<()> {
         merge: Some(Merge {
             branches: "/mnt/anime/d1=RW".into(),
             create_policy: "ff".into(),
-            xattr: "noattr".into(),
         }),
         ..Fixture::default()
     };
     host.signatures
         .insert(partition.number.clone(), vec!["ext4".into()]);
-    plan(&pool, &host)?.apply(&pool, &mut host, &[])?;
+    plan(&pool, &host, &HashSet::new())?.apply(&pool, &mut host, &[])?;
     assert_eq!(
         host.ran[0],
         Action::Mount(partition, pool.drives[1].mount.clone())
@@ -201,14 +207,14 @@ fn never_formats_with_signatures_holders_or_unexpected_mounts() -> Result<()> {
     };
     host.signatures.insert("8:16".into(), vec!["gpt".into()]);
     assert!(
-        plan(&pool, &host)?
+        plan(&pool, &host, &HashSet::new())?
             .apply(&pool, &mut host, &["SERIAL-1".into()])
             .is_err()
     );
     host.signatures.clear();
     host.held.insert("8:16".into());
     assert!(
-        plan(&pool, &host)?
+        plan(&pool, &host, &HashSet::new())?
             .apply(&pool, &mut host, &["SERIAL-1".into()])
             .is_err()
     );
@@ -216,7 +222,7 @@ fn never_formats_with_signatures_holders_or_unexpected_mounts() -> Result<()> {
     host.mounts
         .push(mount(1, "259:1", &pool.drives[0].mount, "ext4"));
     assert!(
-        plan(&pool, &host)?
+        plan(&pool, &host, &HashSet::new())?
             .apply(&pool, &mut host, &["SERIAL-1".into()])
             .is_err()
     );
@@ -231,7 +237,7 @@ fn refuses_a_device_that_changes_after_planning() -> Result<()> {
         disks: vec![disk("SERIAL-1", "/dev/sda", "8:0")],
         ..Fixture::default()
     };
-    let planned = plan(&pool, &host)?;
+    let planned = plan(&pool, &host, &HashSet::new())?;
     host.disks[0].serial = Some("SOMETHING-ELSE".into());
     assert!(
         planned
@@ -250,8 +256,68 @@ fn removes_the_merged_mount_when_all_data_drives_are_missing() -> Result<()> {
         merge: Some(Merge::desired(vec![&pool.drives[0].mount])),
         ..Fixture::default()
     };
-    plan(&pool, &host)?.apply(&pool, &mut host, &[])?;
+    plan(&pool, &host, &HashSet::new())?.apply(&pool, &mut host, &[])?;
     assert_eq!(host.ran, [Action::RemoveMerge(pool.merged)]);
     assert!(host.merge.is_none());
+    Ok(())
+}
+
+#[test]
+fn leaves_a_cold_disk_unprobed_until_wake_then_shelves_it_manually() -> Result<()> {
+    let pool = config();
+    let root = tempfile::tempdir()?;
+    let mut catalog = crate::catalog::Catalog::open_write(&root.path().join("catalog"))?;
+    std::fs::write(root.path().join("Frieren - 12.mkv"), "episode")?;
+    catalog.scan(&pool.drives[1], root.path(), || Ok(()))?;
+    let mut host = Fixture {
+        disks: vec![
+            disk("SERIAL-1", "/dev/sda", "8:0"),
+            disk("SERIAL-2", "/dev/sdb", "8:16"),
+        ],
+        mounts: vec![
+            mount(1, "8:0", &pool.drives[0].mount, "ext4"),
+            mount(2, "0:3", &pool.merged, "fuse.mergerfs"),
+        ],
+        merge: Some(Merge::desired(vec![&pool.drives[0].mount])),
+        ..Fixture::default()
+    };
+    host.signatures.insert("8:16".into(), vec!["ext4".into()]);
+    let cold = HashSet::from(["SERIAL-2".to_owned()]);
+    let planned = plan(&pool, &host, &cold)?;
+    assert!(
+        planned
+            .to_string()
+            .contains("cold shelf, merged: no -> unmounted")
+    );
+    planned.apply(&pool, &mut host, &[])?;
+    assert!(host.probed.borrow().is_empty());
+    assert!(matches!(host.ran.as_slice(), [Action::Idle(_, 180)]));
+
+    host.ran.clear();
+    let (drive, mounted) = wake_show(&pool, &mut host, &catalog, "frieren")?;
+    assert_eq!(drive.name, "d2");
+    assert!(mounted);
+    assert!(
+        matches!(host.ran.as_slice(), [Action::Mount(disk, _), Action::UpdateMerge(..), Action::Idle(_, 120)] if disk.number == "8:16")
+    );
+    assert_eq!(
+        host.merge.as_ref().unwrap().branches,
+        "/mnt/anime/d1=RW:/mnt/anime/d2=RW"
+    );
+
+    host.ran.clear();
+    host.busy = true;
+    assert!(shelve(&pool, &mut host, drive).is_err());
+    assert_eq!(
+        host.merge.as_ref().unwrap().branches,
+        "/mnt/anime/d1=RW:/mnt/anime/d2=RW"
+    );
+    host.busy = false;
+    host.ran.clear();
+    assert!(shelve(&pool, &mut host, drive)?);
+    assert!(
+        matches!(host.ran.as_slice(), [Action::UpdateMerge(..), Action::Unmount(path)] if path == &drive.mount)
+    );
+    assert_eq!(host.merge.as_ref().unwrap().branches, "/mnt/anime/d1=RW");
     Ok(())
 }

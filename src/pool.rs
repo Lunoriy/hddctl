@@ -1,6 +1,6 @@
 mod linux;
 
-pub use linux::{LinuxHost, lock_apply};
+pub use linux::{LinuxHost, lock_apply, lock_watch};
 
 use crate::devices::{Block, Mount};
 use anyhow::{Context, Result, bail, ensure};
@@ -10,8 +10,10 @@ use std::fmt::{self, Display, Formatter};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+mod shelf;
+pub use shelf::{shelve, wake_drive, wake_show};
+
 pub const CREATE_POLICY: &str = "epmfs";
-pub const XATTR_MODE: &str = "passthrough";
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -19,6 +21,14 @@ pub struct Pool {
     pub merged: PathBuf,
     #[serde(default = "default_catalog")]
     pub catalog: PathBuf,
+    #[serde(default = "default_cold_shelf_days")]
+    pub cold_shelf_days: u32,
+    #[serde(default)]
+    pub binge_cache: bool,
+    #[serde(default)]
+    pub habit_spin_up: bool,
+    #[serde(default = "default_playback_state")]
+    pub playback_state: PathBuf,
     #[serde(default)]
     pub drives: Vec<Drive>,
 }
@@ -39,6 +49,14 @@ fn default_catalog() -> PathBuf {
     "catalog.sqlite3".into()
 }
 
+fn default_cold_shelf_days() -> u32 {
+    30
+}
+
+fn default_playback_state() -> PathBuf {
+    "playback-state.json".into()
+}
+
 fn default_timeout() -> u8 {
     120
 }
@@ -48,10 +66,13 @@ impl Pool {
         let file = fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
         let mut pool: Self = toml::from_str(&file)?;
         pool.validate()?;
-        pool.catalog = path
-            .parent()
-            .unwrap_or_else(|| Path::new(""))
-            .join(pool.catalog);
+        let directory = path.parent().unwrap_or_else(|| Path::new(""));
+        pool.catalog = directory.join(pool.catalog);
+        pool.playback_state = directory.join(pool.playback_state);
+        ensure!(
+            pool.catalog != pool.playback_state,
+            "catalog and playback state must use different files"
+        );
         Ok(pool)
     }
 
@@ -125,7 +146,6 @@ fn validate_mount(path: &Path) -> Result<()> {
 pub struct Merge {
     pub branches: String,
     pub create_policy: String,
-    pub xattr: String,
 }
 
 impl Merge {
@@ -137,7 +157,6 @@ impl Merge {
                 .collect::<Vec<_>>()
                 .join(":"),
             create_policy: CREATE_POLICY.into(),
-            xattr: XATTR_MODE.into(),
         }
     }
 }
@@ -150,6 +169,7 @@ pub enum Action {
     CreateMerge(PathBuf, Merge),
     UpdateMerge(PathBuf, Merge, Merge),
     RemoveMerge(PathBuf),
+    Unmount(PathBuf),
 }
 
 pub trait Host {
@@ -165,6 +185,7 @@ pub trait Host {
 #[derive(Debug)]
 enum State<'a> {
     Missing,
+    Cold,
     Blocked(String),
     Mounted,
     NeedsMount(&'a Block),
@@ -178,6 +199,7 @@ struct DrivePlan {
     actual: String,
     desired: PathBuf,
     merged: bool,
+    cold: bool,
 }
 
 #[derive(Debug)]
@@ -190,7 +212,7 @@ pub struct Plan {
     pub actions: Vec<Action>,
 }
 
-pub fn plan(pool: &Pool, host: &impl Host) -> Result<Plan> {
+pub fn plan(pool: &Pool, host: &impl Host, cold: &HashSet<String>) -> Result<Plan> {
     let disks = host.disks()?;
     let mounts = host.mounts()?;
     let mut blockers = Vec::new();
@@ -212,12 +234,20 @@ pub fn plan(pool: &Pool, host: &impl Host) -> Result<Plan> {
         let disk = matching_disk(drive, &disks);
         let state = match disk {
             Ok(None) => State::Missing,
+            Ok(Some(disk)) if cold.contains(&drive.serial) => {
+                match data_block(disk).and_then(|block| data_mount(drive, disk, block, &mounts)) {
+                    Ok(None) => State::Cold,
+                    Ok(Some(_)) => inspect_drive(drive, disk, &mounts, host)?,
+                    Err(error) => State::Blocked(error.to_string()),
+                }
+            }
             Ok(Some(disk)) => inspect_drive(drive, disk, &mounts, host)
                 .with_context(|| format!("inspect {} [{}]", drive.name, drive.serial))?,
             Err(ref error) => State::Blocked(error.to_string()),
         };
         let actual = match state {
             State::Missing => "missing".into(),
+            State::Cold => "cold shelf".into(),
             State::Blocked(ref message) => {
                 blockers.push(format!("{}: {message}", drive.name));
                 format!("blocked ({message})")
@@ -227,7 +257,7 @@ pub fn plan(pool: &Pool, host: &impl Host) -> Result<Plan> {
             State::NeedsFormat(_) => "unmounted (signature-free)".into(),
         };
         if let Ok(Some(disk)) = disk
-            && !matches!(state, State::Blocked(_))
+            && !matches!(state, State::Blocked(_) | State::Cold)
         {
             branches.push(drive.mount.as_path());
             idle_actions.push(Action::Idle(disk.clone(), drive.idle_timeout));
@@ -252,6 +282,7 @@ pub fn plan(pool: &Pool, host: &impl Host) -> Result<Plan> {
             name: drive.name.clone(),
             serial: drive.serial.clone(),
             actual,
+            cold: matches!(state, State::Cold),
             desired: drive.mount.clone(),
             merged,
         });
@@ -488,6 +519,7 @@ impl Plan {
                         drive.name
                     );
                 }
+                Action::Unmount(_) => bail!("unexpected unmount in apply plan"),
                 Action::CreateMerge(..) | Action::UpdateMerge(..) | Action::RemoveMerge(..) => {
                     let disks = host.disks()?;
                     let mounts = host.mounts()?;
@@ -521,12 +553,16 @@ impl Display for Plan {
         for drive in &self.drives {
             writeln!(
                 f,
-                "{} [{}]: {}, merged: {} -> mounted at {}, merged: yes",
+                "{} [{}]: {}, merged: {} -> {}",
                 drive.name,
                 drive.serial,
                 drive.actual,
                 if drive.merged { "yes" } else { "no" },
-                drive.desired.display()
+                if drive.cold {
+                    "unmounted, merged: no".into()
+                } else {
+                    format!("mounted at {}, merged: yes", drive.desired.display())
+                }
             )?;
         }
         writeln!(
@@ -554,8 +590,8 @@ impl Display for Plan {
 
 fn describe_merge(merge: &Merge) -> String {
     format!(
-        "{} (category.create={}, xattr={})",
-        merge.branches, merge.create_policy, merge.xattr
+        "{} (category.create={})",
+        merge.branches, merge.create_policy
     )
 }
 

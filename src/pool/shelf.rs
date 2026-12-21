@@ -1,0 +1,124 @@
+use super::*;
+use crate::catalog::Catalog;
+
+pub fn wake_show<'a>(
+    pool: &'a Pool,
+    host: &mut impl Host,
+    catalog: &Catalog,
+    show: &str,
+) -> Result<(&'a Drive, bool)> {
+    let counts = catalog.show_disks(show)?;
+    let disks = host.disks()?;
+    let mounts = host.mounts()?;
+    let mut best = None;
+    for drive in &pool.drives {
+        if let Some(&count) = counts.get(&drive.serial)
+            && matching_disk(drive, &disks)?.is_some()
+        {
+            let score = (count, mounted_drive(drive, &disks, &mounts)?.is_some());
+            if best.is_none_or(|(_, previous)| score > previous) {
+                best = Some((drive, score));
+            }
+        }
+    }
+    let (drive, _) = best.with_context(|| format!("no available cataloged disk holds {show:?}"))?;
+    let mounted = wake_drive(pool, host, drive)?;
+    catalog.set_shelved(&drive.serial, false)?;
+    Ok((drive, mounted))
+}
+
+pub fn wake_drive(pool: &Pool, host: &mut impl Host, drive: &Drive) -> Result<bool> {
+    let disks = host.disks()?;
+    let mounts = host.mounts()?;
+    let disk = matching_disk(drive, &disks)?.context("disk is missing")?;
+    let actual = current_merge(pool, &mounts, host)?;
+    let mut paths = Vec::new();
+    for candidate in &pool.drives {
+        if candidate.serial == drive.serial || mounted_drive(candidate, &disks, &mounts)?.is_some()
+        {
+            paths.push(candidate.mount.as_path());
+        }
+    }
+    let desired = Merge::desired(paths);
+    let mut actions = Vec::new();
+    let mounted = match inspect_drive(drive, disk, &mounts, host)? {
+        State::Mounted => false,
+        State::NeedsMount(block) => {
+            actions.push(Action::Mount(block.clone(), drive.mount.clone()));
+            true
+        }
+        State::Blocked(message) => bail!("{}: {message}", drive.name),
+        _ => bail!("{} has no mountable ext4 volume", drive.name),
+    };
+    if let Some(action) = merge_change(pool, &actual, &desired) {
+        actions.push(action);
+    }
+    if mounted {
+        actions.push(Action::Idle(disk.clone(), drive.idle_timeout));
+    }
+    Plan {
+        drives: Vec::new(),
+        actual_merge: actual,
+        desired_merge: desired,
+        merge_target: pool.merged.clone(),
+        blockers: Vec::new(),
+        actions,
+    }
+    .apply(pool, host, &[])?;
+    Ok(mounted)
+}
+
+pub fn shelve(pool: &Pool, host: &mut impl Host, drive: &Drive) -> Result<bool> {
+    let disks = host.disks()?;
+    let mounts = host.mounts()?;
+    let expected = mounted_drive(drive, &disks, &mounts)?.map(|mount| mount.id);
+    let actual = current_merge(pool, &mounts, host)?;
+    let mut paths = Vec::new();
+    for candidate in &pool.drives {
+        if candidate.serial != drive.serial && mounted_drive(candidate, &disks, &mounts)?.is_some()
+        {
+            paths.push(candidate.mount.as_path());
+        }
+    }
+    let desired = Merge::desired(paths);
+    let detach = merge_change(pool, &actual, &desired);
+    let unmount = expected.map(|_| Action::Unmount(drive.mount.clone()));
+    let actions: Vec<_> = detach.iter().chain(unmount.iter()).cloned().collect();
+    host.preflight(&actions)?;
+    if let Some(action) = &detach {
+        host.run(action)?;
+    }
+    if let Some(action) = &unmount
+        && let Err(error) = unmount_checked(host, drive, expected, action)
+    {
+        // Restore visibility if the disk is still mounted after a busy unmount.
+        if mounted_drive(drive, &host.disks()?, &host.mounts()?)?.is_some()
+            && let Some(previous) = &actual
+            && let Some(restore) =
+                merge_change(pool, &current_merge(pool, &host.mounts()?, host)?, previous)
+        {
+            host.run(&restore).with_context(|| {
+                format!("unmount failed ({error:#}) and restoring the view failed")
+            })?;
+        }
+        return Err(error);
+    }
+    Ok(expected.is_some())
+}
+
+fn current_merge(pool: &Pool, mounts: &[Mount], host: &impl Host) -> Result<Option<Merge>> {
+    merge_mount(&pool.merged, mounts)?
+        .map(|_| host.merge(&pool.merged))
+        .transpose()
+}
+
+fn unmount_checked(
+    host: &mut impl Host,
+    drive: &Drive,
+    expected: Option<u64>,
+    action: &Action,
+) -> Result<()> {
+    let actual = mounted_drive(drive, &host.disks()?, &host.mounts()?)?.map(|mount| mount.id);
+    ensure!(actual == expected, "mount changed for {}", drive.name);
+    host.run(action)
+}

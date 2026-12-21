@@ -5,6 +5,7 @@ use serde::Deserialize;
 use std::ffi::{CString, OsStr, OsString};
 use std::fmt::{self, Display, Formatter};
 use std::fs::{self, File, OpenOptions};
+use std::io::Read;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::path::Path;
@@ -12,6 +13,26 @@ use std::path::Path;
 #[derive(Default)]
 pub struct LinuxHost {
     devices: Linux,
+}
+
+impl LinuxHost {
+    pub(crate) fn spin_up(&self, block: &Block) -> Result<()> {
+        verify_node(block)?;
+        if self.devices.spin(block) == crate::devices::Spin::Active {
+            return Ok(());
+        }
+        let mut file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECT | libc::O_NOFOLLOW)
+            .open(&block.path)
+            .with_context(|| format!("open {} for a wake read", block.path.display()))?;
+        verify_metadata(block, &file.metadata()?)?;
+        #[repr(align(4096))]
+        struct Sector([u8; 4096]);
+        let mut sector = Sector([0; 4096]);
+        file.read_exact(&mut sector.0)
+            .with_context(|| format!("read {} to wake the disk", block.path.display()))
+    }
 }
 
 impl Host for LinuxHost {
@@ -62,7 +83,6 @@ impl Host for LinuxHost {
         Ok(Merge {
             branches: get_attr(&config, "branches")?,
             create_policy: get_attr(&config, "category.create")?,
-            xattr: get_attr(&config, "xattr")?,
         })
     }
 
@@ -97,11 +117,8 @@ impl Host for LinuxHost {
                 if old.create_policy != desired.create_policy {
                     set_attr(&config, "category.create", &desired.create_policy)?;
                 }
-                if old.xattr != desired.xattr {
-                    set_attr(&config, "xattr", &desired.xattr)?;
-                }
             }
-            Action::RemoveMerge(_) => {}
+            Action::RemoveMerge(_) | Action::Unmount(_) => {}
         }
         if let Some((program, args)) = command(action) {
             checked(program, args)?;
@@ -111,6 +128,14 @@ impl Host for LinuxHost {
 }
 
 pub fn lock_apply() -> Result<File> {
+    lock_file("/run/lock/hddctl.lock")
+}
+
+pub fn lock_watch() -> Result<File> {
+    lock_file("/run/lock/hddctl-watch.lock")
+}
+
+fn lock_file(path: &str) -> Result<File> {
     let lock = OpenOptions::new()
         .read(true)
         .write(true)
@@ -118,8 +143,8 @@ pub fn lock_apply() -> Result<File> {
         .truncate(false)
         .mode(0o600)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open("/run/lock/hddctl.lock")
-        .context("open /run/lock/hddctl.lock")?;
+        .open(path)
+        .with_context(|| format!("open {path}"))?;
     let metadata = lock.metadata()?;
     // SAFETY: geteuid takes no arguments and has no memory preconditions.
     let euid = unsafe { libc::geteuid() };
@@ -127,13 +152,17 @@ pub fn lock_apply() -> Result<File> {
         metadata.is_file() && metadata.uid() == euid && metadata.mode() & 0o022 == 0,
         "unsafe apply lock file"
     );
-    lock.try_lock().context("lock the pool for apply")?;
+    lock.try_lock().with_context(|| format!("lock {path}"))?;
     Ok(lock)
 }
 
 fn verify_node(block: &Block) -> Result<()> {
     let info =
         fs::metadata(&block.path).with_context(|| format!("inspect {}", block.path.display()))?;
+    verify_metadata(block, &info)
+}
+
+fn verify_metadata(block: &Block, info: &fs::Metadata) -> Result<()> {
     let raw = info.rdev();
     let number = format!("{}:{}", libc::major(raw), libc::minor(raw));
     ensure!(
@@ -227,17 +256,13 @@ fn command(action: &Action) -> Option<(&'static str, Vec<OsString>)> {
             "mergerfs",
             vec![
                 "-o".into(),
-                format!(
-                    "category.create={},xattr={},nosuid,nodev",
-                    merge.create_policy, merge.xattr
-                )
-                .into(),
+                format!("category.create={},nosuid,nodev", merge.create_policy).into(),
                 merge.branches.clone().into(),
                 path_arg(target),
             ],
         ),
         Action::UpdateMerge(..) => return None,
-        Action::RemoveMerge(target) => ("umount", vec![path_arg(target)]),
+        Action::RemoveMerge(target) | Action::Unmount(target) => ("umount", vec![path_arg(target)]),
     })
 }
 
@@ -252,7 +277,6 @@ impl Display for Action {
                     &old.create_policy,
                     &desired.create_policy,
                 ),
-                ("xattr", &old.xattr, &desired.xattr),
             ] {
                 if old != new {
                     write!(f, " {name}={new:?}")?;
@@ -279,14 +303,13 @@ mod tests {
         let config = Merge {
             branches: "/mnt/d1=RW:/mnt/d2=RW".into(),
             create_policy: "epmfs".into(),
-            xattr: "passthrough".into(),
         };
         let (_, args) = command(&Action::CreateMerge("/pool".into(), config)).unwrap();
         assert_eq!(
             args,
             [
                 "-o",
-                "category.create=epmfs,xattr=passthrough,nosuid,nodev",
+                "category.create=epmfs,nosuid,nodev",
                 "/mnt/d1=RW:/mnt/d2=RW",
                 "/pool"
             ]

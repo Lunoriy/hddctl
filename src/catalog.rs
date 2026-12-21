@@ -1,12 +1,14 @@
+use crate::playback::habit::{LocalTime, Sample};
 use crate::pool::{Drive, Pool};
 use anyhow::{Context, Result, ensure};
 use regex::Regex;
 use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt::{self, Display, Formatter};
-use std::os::unix::ffi::OsStrExt;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::MetadataExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 use std::time::Duration;
 use walkdir::WalkDir;
@@ -25,6 +27,24 @@ const SCHEMA: &str = "
         mtime_nsec INTEGER NOT NULL,
         PRIMARY KEY (serial, path)
     );
+    CREATE TABLE IF NOT EXISTS drive_activity (
+        serial TEXT PRIMARY KEY,
+        last_open INTEGER,
+        shelved INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE TABLE IF NOT EXISTS playbacks (
+        id INTEGER PRIMARY KEY,
+        started_at INTEGER NOT NULL,
+        local_day INTEGER NOT NULL,
+        weekday INTEGER NOT NULL,
+        minute INTEGER NOT NULL,
+        serial TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS playback_by_day ON playbacks (local_day, started_at, id);
+    CREATE TABLE IF NOT EXISTS habit_wakes (
+        local_day INTEGER PRIMARY KEY,
+        serial TEXT NOT NULL
+    );
     CREATE INDEX IF NOT EXISTS file_episodes ON files (show, episode, serial)
         WHERE show IS NOT NULL;
 ";
@@ -32,7 +52,7 @@ const SCHEMA: &str = "
 pub struct Catalog(Connection);
 
 impl Catalog {
-    pub fn open_for_scan(path: &Path) -> Result<Self> {
+    pub fn open_write(path: &Path) -> Result<Self> {
         let db = Connection::open(path).with_context(|| format!("open {}", path.display()))?;
         db.busy_timeout(Duration::from_secs(5))?;
         db.execute_batch(SCHEMA)?;
@@ -44,6 +64,134 @@ impl Catalog {
             .with_context(|| format!("open {}, run scan first", path.display()))?;
         db.busy_timeout(Duration::from_secs(5))?;
         Ok(Self(db))
+    }
+
+    pub fn cold_serials(path: &Path, idle_days: u32, now: i64) -> Result<HashSet<String>> {
+        if !path.try_exists()? {
+            return Ok(HashSet::new());
+        }
+        let catalog = Self::open_read_only(path)?;
+        let has_activity: bool = catalog.0.query_row(
+            "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE name = 'drive_activity')",
+            [],
+            |row| row.get(0),
+        )?;
+        let mut query = catalog.0.prepare(if has_activity {
+            "SELECT scans.serial FROM scans LEFT JOIN drive_activity USING (serial)
+             WHERE ?1 IS NOT NULL AND (last_open IS NULL OR last_open <= ?1)
+             UNION SELECT serial FROM drive_activity WHERE shelved = 1"
+        } else {
+            "SELECT serial FROM scans WHERE ?1 IS NOT NULL"
+        })?;
+        let cutoff = (idle_days != 0).then(|| now.saturating_sub(i64::from(idle_days) * 86400));
+        Ok(query
+            .query_map([cutoff], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn record_open(&self, serial: &str, now: i64) -> Result<()> {
+        self.0.execute(
+            "INSERT INTO drive_activity (serial, last_open) VALUES (?1, ?2)
+             ON CONFLICT(serial) DO UPDATE SET
+             last_open = MAX(COALESCE(last_open, excluded.last_open), excluded.last_open)",
+            params![serial, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_shelved(&self, serial: &str, shelved: bool) -> Result<()> {
+        self.0.execute(
+            "INSERT INTO drive_activity (serial, shelved) VALUES (?1, ?2)
+             ON CONFLICT(serial) DO UPDATE SET shelved = excluded.shelved",
+            params![serial, shelved],
+        )?;
+        Ok(())
+    }
+
+    pub fn show_disks(&self, show: &str) -> Result<BTreeMap<String, usize>> {
+        let mut query = self.0.prepare(
+            "SELECT serial, COUNT(DISTINCT episode) FROM files
+             WHERE show = ?1 COLLATE NOCASE GROUP BY serial",
+        )?;
+        Ok(query
+            .query_map([show], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub(crate) fn upcoming(
+        &self,
+        pool: &Pool,
+        show: &str,
+        after: &str,
+    ) -> Result<Vec<Vec<EpisodeFile>>> {
+        let configured: HashSet<_> = pool
+            .drives
+            .iter()
+            .map(|drive| drive.serial.as_str())
+            .collect();
+        let mut query = self.0.prepare(
+            "SELECT episode, serial, path FROM files WHERE show = ?1 COLLATE NOCASE ORDER BY serial, path",
+        )?;
+        let rows = query.query_map([show], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Vec<u8>>(2)?,
+            ))
+        })?;
+        let mut episodes: BTreeMap<String, Vec<EpisodeFile>> = BTreeMap::new();
+        for row in rows {
+            let (episode, serial, path) = row?;
+            if configured.contains(serial.as_str()) && compare_episode(&episode, after).is_gt() {
+                episodes.entry(episode).or_default().push(EpisodeFile {
+                    serial,
+                    path: std::ffi::OsString::from_vec(path).into(),
+                });
+            }
+        }
+        let mut episodes: Vec<_> = episodes.into_iter().collect();
+        episodes.sort_by(|(left, _), (right, _)| compare_episode(left, right));
+        Ok(episodes
+            .into_iter()
+            .take(2)
+            .map(|(_, copies)| copies)
+            .collect())
+    }
+
+    pub(crate) fn record_start(&self, serial: &str, time: LocalTime) -> Result<()> {
+        self.0.execute(
+            "INSERT INTO playbacks (started_at, local_day, weekday, minute, serial)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![time.unix, time.day, time.weekday, time.minute, serial],
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn weekday_samples(&self, time: LocalTime, since: i64) -> Result<Vec<Sample>> {
+        let mut query = self.0.prepare(
+            "SELECT minute, serial FROM (
+                 SELECT minute, serial, ROW_NUMBER() OVER (
+                     PARTITION BY local_day ORDER BY started_at, id
+                 ) AS position
+                 FROM playbacks WHERE weekday = ?1 AND local_day < ?2 AND started_at >= ?3
+             ) WHERE position = 1",
+        )?;
+        Ok(query
+            .query_map(params![time.weekday, time.day, since], |row| {
+                Ok(Sample {
+                    minute: row.get(0)?,
+                    serial: row.get(1)?,
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub(crate) fn claim_wake(&self, serial: &str, time: LocalTime) -> Result<bool> {
+        Ok(self.0.execute(
+            "INSERT OR IGNORE INTO habit_wakes (local_day, serial)
+             SELECT ?1, ?2 WHERE NOT EXISTS (SELECT 1 FROM playbacks WHERE local_day = ?1)",
+            params![time.day, serial],
+        )? == 1)
     }
 
     pub fn scan(
@@ -200,7 +348,7 @@ impl Catalog {
     }
 }
 
-fn episode_from_path(path: &Path) -> Option<(&str, String)> {
+pub(crate) fn episode_from_path(path: &Path) -> Option<(&str, String)> {
     static EPISODE: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
             r"^(?:\[[^\]]+\]\s*)*(?P<show>.+?)\s+-\s+(?P<episode>[0-9]{1,5}(?:\.[0-9]+)?)(?:v[0-9]+)?(?:\s+.*|\[.*|\(.*)?$",
@@ -223,15 +371,22 @@ fn episode_from_path(path: &Path) -> Option<(&str, String)> {
     (!show.is_empty()).then_some((show, episode))
 }
 
+fn compare_episode(left: &str, right: &str) -> Ordering {
+    let left_whole = left.split('.').next().unwrap_or_default();
+    let right_whole = right.split('.').next().unwrap_or_default();
+    left_whole
+        .len()
+        .cmp(&right_whole.len())
+        .then_with(|| left.cmp(right))
+}
+
 fn sort_episodes(episodes: &mut [String]) {
-    episodes.sort_by(|left, right| {
-        let left_whole = left.split('.').next().unwrap_or_default();
-        let right_whole = right.split('.').next().unwrap_or_default();
-        left_whole
-            .len()
-            .cmp(&right_whole.len())
-            .then_with(|| left.cmp(right))
-    });
+    episodes.sort_by(|left, right| compare_episode(left, right));
+}
+
+pub(crate) struct EpisodeFile {
+    pub serial: String,
+    pub path: PathBuf,
 }
 
 #[derive(Default)]
@@ -369,7 +524,7 @@ mod tests {
         }
         std::os::unix::fs::symlink(&one, two.join("skip-link"))?;
         let database = dir.path().join("catalog.sqlite3");
-        let mut catalog = Catalog::open_for_scan(&database)?;
+        let mut catalog = Catalog::open_write(&database)?;
         assert_eq!(catalog.scan(&pool.drives[0], &one, || Ok(()))?, 2);
         assert_eq!(catalog.scan(&pool.drives[1], &two, || Ok(()))?, 5);
         let report = Catalog::open_read_only(&database)?.lose(&pool, &pool.drives[1])?;
@@ -390,6 +545,38 @@ mod tests {
     }
 
     #[test]
+    fn ages_cold_shelf_entries_and_accepts_stage_one_catalogs() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let database = dir.path().join("catalog.sqlite3");
+        let old = Connection::open(&database)?;
+        old.execute_batch(
+            "CREATE TABLE scans (serial TEXT PRIMARY KEY); INSERT INTO scans VALUES ('S1');",
+        )?;
+        let now = 60 * 86400;
+        assert_eq!(
+            Catalog::cold_serials(&database, 30, now)?,
+            HashSet::from(["S1".into()])
+        );
+        assert!(Catalog::cold_serials(&database, 0, now)?.is_empty());
+        let catalog = Catalog::open_write(&database)?;
+        catalog.record_open("S1", now)?;
+        catalog.record_open("S1", now - 86400)?;
+        assert!(Catalog::cold_serials(&database, 30, now + 30 * 86400 - 1)?.is_empty());
+        assert_eq!(
+            Catalog::cold_serials(&database, 30, now + 30 * 86400)?,
+            HashSet::from(["S1".into()])
+        );
+        catalog.set_shelved("S1", true)?;
+        assert_eq!(
+            Catalog::cold_serials(&database, 0, now)?,
+            HashSet::from(["S1".into()])
+        );
+        catalog.set_shelved("S1", false)?;
+        assert!(Catalog::cold_serials(&database, 30, now)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
     fn failed_rescan_preserves_snapshot_and_success_removes_old_paths() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let root = dir.path().join("data");
@@ -397,7 +584,7 @@ mod tests {
         fs::write(root.join("Solo - 01.mkv"), b"old")?;
         let pool = pool();
         let drive = &pool.drives[1];
-        let mut catalog = Catalog::open_for_scan(&dir.path().join("catalog"))?;
+        let mut catalog = Catalog::open_write(&dir.path().join("catalog"))?;
         assert!(catalog.lose(&pool, drive).is_err());
         catalog.scan(drive, &root, || Ok(()))?;
         fs::remove_file(root.join("Solo - 01.mkv"))?;

@@ -1,7 +1,7 @@
-mod activity;
-
-use self::activity::Watch;
+use crate::activity::Watch;
+use crate::catalog::Catalog;
 use crate::devices::{Linux, Spin};
+use crate::playback::unix_now;
 use crate::pool::{Pool, matching_disk, merge_mount, mounted_drive};
 use anyhow::Result;
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
@@ -29,6 +29,7 @@ struct DiskRow {
     temperature: Option<i64>,
     free: Option<u128>,
     cached: bool,
+    cold: bool,
 }
 
 fn poll_disks(
@@ -38,22 +39,21 @@ fn poll_disks(
 ) -> Result<Vec<DiskRow>> {
     let disks = linux.disks()?;
     let mounts = linux.mounts()?;
+    let cold = Catalog::cold_serials(&pool.catalog, pool.cold_shelf_days, unix_now()?)?;
     let mut rows = Vec::with_capacity(pool.drives.len());
     for drive in &pool.drives {
         let disk = matching_disk(drive, &disks)?;
-        let spin = disk.map_or(Spin::Missing, |disk| linux.spin(disk));
-        let mut temperature = None;
+        let (spin, temperature) = disk.map_or((Spin::Missing, None), |disk| linux.telemetry(disk));
         let mut free = None;
         let mut cached = false;
-        let mount = mounted_drive(drive, &disks, &mounts).ok().flatten();
-        if spin == Spin::Active {
-            temperature = disk.and_then(|disk| linux.temperature(disk));
-            if let Some(mount) = mount
-                && let Ok(bytes) = free_space(&drive.mount)
-            {
-                free_cache.insert(drive.serial.clone(), (mount.id, bytes));
-                free = Some(bytes);
-            }
+        let mounted = mounted_drive(drive, &disks, &mounts);
+        let mount = mounted.as_ref().ok().and_then(|mount| *mount);
+        if spin == Spin::Active
+            && let Some(mount) = mount
+            && let Ok(bytes) = free_space(&drive.mount)
+        {
+            free_cache.insert(drive.serial.clone(), (mount.id, bytes));
+            free = Some(bytes);
         }
         if free.is_none()
             && let Some(mount) = mount
@@ -69,6 +69,7 @@ fn poll_disks(
             temperature,
             free,
             cached,
+            cold: disk.is_some() && matches!(mounted, Ok(None)) && cold.contains(&drive.serial),
         });
     }
     Ok(rows)
@@ -126,6 +127,7 @@ fn dashboard(terminal: &mut DefaultTerminal, pool: Arc<Pool>) -> Result<()> {
             temperature: None,
             free: None,
             cached: false,
+            cold: false,
         })
         .collect();
     let mut status = String::new();
@@ -195,7 +197,7 @@ impl Activity {
             match mount_id {
                 Ok(Some(id)) if self.mount_id == Some(id) && self.watch.is_some() => {}
                 Ok(Some(id)) => {
-                    self.watch = match Watch::new(merged) {
+                    self.watch = match Watch::new(merged, false) {
                         Ok(watch) => Some(watch),
                         Err(error) => {
                             self.label = format!("Read tracking unavailable: {error:#}");
@@ -217,7 +219,7 @@ impl Activity {
             }
         }
         if let Some(watch) = &mut self.watch {
-            match watch.poll() {
+            match watch.poll(|_| {}) {
                 Ok(path) => {
                     self.label = path.map_or_else(|| "No recent reads.".into(), display_path)
                 }
@@ -282,18 +284,26 @@ fn render(
                     )
                 },
             );
-            Row::new([disk.name.clone(), spin.into(), temperature, free])
+            let shelf = if disk.cold { "Cold shelf" } else { "—" };
+            Row::new([
+                disk.name.clone(),
+                spin.into(),
+                temperature,
+                free,
+                shelf.into(),
+            ])
         });
         let table = Table::new(
             rows,
             [
-                Constraint::Percentage(25),
-                Constraint::Percentage(25),
-                Constraint::Percentage(23),
-                Constraint::Percentage(27),
+                Constraint::Percentage(18),
+                Constraint::Percentage(20),
+                Constraint::Percentage(18),
+                Constraint::Percentage(20),
+                Constraint::Percentage(24),
             ],
         )
-        .header(Row::new(["Disk", "Spin", "Temp", "Free"]))
+        .header(Row::new(["Disk", "Spin", "Temp", "Free", "Shelf"]))
         .block(Block::bordered().title("Drives"))
         .row_highlight_style(Style::default().bg(Color::DarkGray));
         frame.render_stateful_widget(table, drives, state);
@@ -353,6 +363,7 @@ mod tests {
                 temperature: Some(36_500),
                 free: Some(2 << 30),
                 cached: false,
+                cold: false,
             },
             DiskRow {
                 name: "d2".into(),
@@ -360,6 +371,7 @@ mod tests {
                 temperature: None,
                 free: Some(5 << 30),
                 cached: true,
+                cold: true,
             },
         ];
         let view = contents(&rows, "Frieren - 12.mkv", (80, 12))?;
@@ -370,6 +382,7 @@ mod tests {
             "d2",
             "Standby",
             "5.0 GiB *",
+            "Cold shelf",
             "Frieren - 12.mkv",
         ] {
             assert!(view.contains(expected), "missing {expected}");

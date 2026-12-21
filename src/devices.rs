@@ -47,6 +47,7 @@ pub enum Spin {
 pub struct Linux {
     sys: PathBuf,
     mountinfo: PathBuf,
+    hdparm: PathBuf,
 }
 
 impl Default for Linux {
@@ -54,6 +55,7 @@ impl Default for Linux {
         Self {
             sys: "/sys".into(),
             mountinfo: "/proc/self/mountinfo".into(),
+            hdparm: "hdparm".into(),
         }
     }
 }
@@ -92,7 +94,7 @@ impl Linux {
     }
 
     pub fn spin(&self, disk: &Block) -> Spin {
-        if let Ok(output) = checked("hdparm", [OsStr::new("-C"), disk.path.as_os_str()]) {
+        if let Ok(output) = checked(&self.hdparm, [OsStr::new("-C"), disk.path.as_os_str()]) {
             let state = parse_spin(&output);
             if state != Spin::Unknown {
                 return state;
@@ -109,9 +111,15 @@ impl Linux {
         }
     }
 
-    pub fn temperature(&self, disk: &Block) -> Option<i64> {
-        let device = self.sys.join("dev/block").join(&disk.number).join("device");
-        temperature_at(&device)
+    pub fn telemetry(&self, disk: &Block) -> (Spin, Option<i64>) {
+        let spin = self.spin(disk);
+        let temperature = if spin == Spin::Active {
+            let device = self.sys.join("dev/block").join(&disk.number).join("device");
+            temperature_at(&device)
+        } else {
+            None
+        };
+        (spin, temperature)
     }
 }
 
@@ -149,7 +157,7 @@ fn parse_spin(bytes: &[u8]) -> Spin {
         .unwrap_or(Spin::Unknown)
 }
 
-pub fn temperature_at(device: &Path) -> Option<i64> {
+fn temperature_at(device: &Path) -> Option<i64> {
     // Each drivetemp instance exposes one current temperature in millidegrees.
     let mut sensors: Vec<_> = fs::read_dir(device.join("hwmon"))
         .ok()?
@@ -172,15 +180,17 @@ pub fn temperature_at(device: &Path) -> Option<i64> {
 }
 
 pub fn checked(
-    program: &str,
+    program: impl AsRef<OsStr>,
     args: impl IntoIterator<Item = impl AsRef<OsStr>>,
 ) -> Result<Vec<u8>> {
+    let program = program.as_ref();
+    let name = program.to_string_lossy();
     let output = Command::new(program)
         .args(args)
         .env("LC_ALL", "C")
         .output()
-        .with_context(|| format!("run {program}"))?;
-    output_bytes(program, output)
+        .with_context(|| format!("run {name}"))?;
+    output_bytes(&name, output)
 }
 
 fn output_bytes(program: &str, output: Output) -> Result<Vec<u8>> {
@@ -278,7 +288,7 @@ mod tests {
     }
 
     #[test]
-    fn reads_drivetemp_via_sysfs_device_number() -> Result<()> {
+    fn only_opens_drivetemp_after_hdparm_reports_active() -> Result<()> {
         let root = tempfile::tempdir()?;
         let device = root.path().join("devices/example/device");
         fs::create_dir_all(device.join("hwmon/hwmon4"))?;
@@ -295,6 +305,7 @@ mod tests {
         let linux = Linux {
             sys: root.path().into(),
             mountinfo: root.path().join("mountinfo"),
+            hdparm: root.path().join("hdparm"),
         };
         let disk = Block {
             path: "/dev/sda".into(),
@@ -304,9 +315,53 @@ mod tests {
             ro: false,
             children: vec![],
         };
-        assert_eq!(linux.temperature(&disk), Some(37_000));
-        fs::write(device.join("hwmon/hwmon8/temp1_input"), "bad")?;
-        assert_eq!(linux.temperature(&disk), None);
+        use std::ffi::CString;
+        use std::io::{self, Read};
+        use std::os::fd::{AsRawFd, FromRawFd};
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::PermissionsExt;
+
+        fs::write(
+            &linux.hdparm,
+            r#"#!/bin/sh
+cd "$(dirname "$0")" || exit 1
+printf '%s\n' "$*" >> calls
+printf ' drive state is: %s\n' "$(cat state)"
+"#,
+        )?;
+        fs::set_permissions(&linux.hdparm, fs::Permissions::from_mode(0o755))?;
+        let sensor = device.join("hwmon/hwmon8/temp1_input");
+        let sensor = CString::new(sensor.as_os_str().as_bytes())?;
+        // SAFETY: inotify_init1 returns a new fd on success.
+        let fd = unsafe { libc::inotify_init1(libc::IN_CLOEXEC | libc::IN_NONBLOCK) };
+        ensure!(fd >= 0, "{}", io::Error::last_os_error());
+        // SAFETY: fd is owned by the test and sensor is a live C string.
+        let mut watch = unsafe { fs::File::from_raw_fd(fd) };
+        ensure!(
+            unsafe { libc::inotify_add_watch(watch.as_raw_fd(), sensor.as_ptr(), libc::IN_OPEN) }
+                >= 0
+        );
+
+        let mut events = [0; 128];
+        fs::write(root.path().join("state"), "standby")?;
+        assert_eq!(linux.telemetry(&disk), (Spin::Standby, None));
+        assert_eq!(
+            watch.read(&mut events).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        fs::write(root.path().join("state"), "unknown")?;
+        assert_eq!(linux.telemetry(&disk), (Spin::Unknown, None));
+        assert_eq!(
+            watch.read(&mut events).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        fs::write(root.path().join("state"), "active/idle")?;
+        assert_eq!(linux.telemetry(&disk), (Spin::Active, Some(37_000)));
+        assert!(watch.read(&mut events)? > 0);
+        assert_eq!(
+            fs::read_to_string(root.path().join("calls"))?,
+            "-C /dev/sda\n".repeat(3)
+        );
         Ok(())
     }
 

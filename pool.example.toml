@@ -1,5 +1,10 @@
 merged = "/srv/anime"
 catalog = "catalog.sqlite3"
+# Keep idle cataloged disks off the pool on apply. 0 disables the idle rule.
+cold_shelf_days = 30
+binge_cache = false
+playback_state = "playback-state.json"
+habit_spin_up = false
 
 [[drives]]
 name = "d1"

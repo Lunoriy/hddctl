@@ -3,13 +3,20 @@ use std::collections::BTreeMap;
 use std::ffi::CString;
 use std::fs::{self, File};
 use std::io::{self, Read};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 const METADATA_SIZE: usize = 24;
 const RECENT_WINDOW: Duration = Duration::from_secs(15);
+
+pub struct Notice<'a> {
+    pub pid: i32,
+    pub path: &'a Path,
+    pub mask: u64,
+    pub file: Option<&'a File>,
+}
 
 pub struct Watch {
     mount: PathBuf,
@@ -18,7 +25,7 @@ pub struct Watch {
 }
 
 impl Watch {
-    pub fn new(mount: &Path) -> Result<Self> {
+    pub fn new(mount: &Path, track_opens: bool) -> Result<Self> {
         let path = CString::new(mount.as_os_str().as_bytes())?;
         // SAFETY: fanotify_init takes only numeric flags. A successful call returns an owned fd.
         let fd = unsafe {
@@ -32,12 +39,14 @@ impl Watch {
         }
         // SAFETY: fd was just returned by fanotify_init and has no other owner.
         let file = unsafe { File::from_raw_fd(fd) };
+        let mask =
+            libc::FAN_ACCESS | libc::FAN_CLOSE | if track_opens { libc::FAN_OPEN } else { 0 };
         // SAFETY: file is open and path is a live NUL-terminated string for this call.
         let result = unsafe {
             libc::fanotify_mark(
                 file.as_raw_fd(),
                 libc::FAN_MARK_ADD | libc::FAN_MARK_MOUNT,
-                libc::FAN_ACCESS | libc::FAN_CLOSE,
+                mask,
                 libc::AT_FDCWD,
                 path.as_ptr(),
             )
@@ -52,7 +61,7 @@ impl Watch {
         })
     }
 
-    pub fn poll(&mut self) -> Result<Option<&Path>> {
+    pub fn poll(&mut self, mut observe: impl FnMut(Notice<'_>)) -> Result<Option<&Path>> {
         let now = Instant::now();
         let mut bytes = [0; 8192];
         for _ in 0..4 {
@@ -69,16 +78,28 @@ impl Watch {
                 records = &records[event.length..];
                 if event.mask & libc::FAN_Q_OVERFLOW != 0 {
                     self.recent.reads.clear();
+                    observe(Notice {
+                        pid: 0,
+                        path: Path::new(""),
+                        mask: event.mask,
+                        file: None,
+                    });
                 }
                 if event.fd < 0 {
                     continue;
                 }
                 // SAFETY: each event fd read from this kernel queue is transferred to us once.
-                let fd = unsafe { OwnedFd::from_raw_fd(event.fd) };
-                if let Ok(path) = fs::read_link(format!("/proc/self/fd/{}", fd.as_raw_fd()))
+                let file = unsafe { File::from_raw_fd(event.fd) };
+                if let Ok(path) = fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))
                     && let Ok(relative) = path.strip_prefix(&self.mount)
                     && !relative.as_os_str().is_empty()
                 {
+                    observe(Notice {
+                        pid: event.pid,
+                        path: relative,
+                        mask: event.mask,
+                        file: Some(&file),
+                    });
                     self.recent
                         .record(event.pid, relative.to_owned(), event.mask, now);
                 }
