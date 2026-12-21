@@ -8,7 +8,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::Read;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 #[derive(Default)]
 pub struct LinuxHost {
@@ -16,7 +16,7 @@ pub struct LinuxHost {
 }
 
 impl LinuxHost {
-    pub(crate) fn spin_up(&self, block: &Block) -> Result<()> {
+    pub fn spin_up(&self, block: &Block) -> Result<()> {
         verify_node(block)?;
         if self.devices.spin(block) == crate::devices::Spin::Active {
             return Ok(());
@@ -140,6 +140,12 @@ pub fn lock_watch() -> Result<File> {
 }
 
 fn lock_file(path: &str) -> Result<File> {
+    let path = match std::env::var_os("HDDCTL_LOCK_DIR") {
+        Some(directory) => {
+            PathBuf::from(directory).join(Path::new(path).file_name().context("lock file name")?)
+        }
+        None => PathBuf::from(path),
+    };
     let lock = OpenOptions::new()
         .read(true)
         .write(true)
@@ -147,8 +153,8 @@ fn lock_file(path: &str) -> Result<File> {
         .truncate(false)
         .mode(0o600)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)
-        .with_context(|| format!("open {path}"))?;
+        .open(&path)
+        .with_context(|| format!("open {}", path.display()))?;
     let metadata = lock.metadata()?;
     // SAFETY: geteuid takes no arguments and has no memory preconditions.
     let euid = unsafe { libc::geteuid() };
@@ -156,7 +162,8 @@ fn lock_file(path: &str) -> Result<File> {
         metadata.is_file() && metadata.uid() == euid && metadata.mode() & 0o022 == 0,
         "unsafe apply lock file"
     );
-    lock.try_lock().with_context(|| format!("lock {path}"))?;
+    lock.try_lock()
+        .with_context(|| format!("lock {}", path.display()))?;
     Ok(lock)
 }
 

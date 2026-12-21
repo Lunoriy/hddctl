@@ -15,6 +15,10 @@ pub struct Block {
     #[serde(rename = "type")]
     pub kind: String,
     pub serial: Option<String>,
+    #[serde(default)]
+    pub uuid: Option<String>,
+    #[serde(default)]
+    pub label: Option<String>,
     #[serde(rename = "maj:min")]
     pub number: String,
     pub ro: bool,
@@ -56,9 +60,14 @@ pub struct Linux {
 
 impl Default for Linux {
     fn default() -> Self {
+        let path = |name: &str, fallback: &str| {
+            std::env::var_os(name)
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from(fallback))
+        };
         Self {
-            sys: "/sys".into(),
-            mountinfo: "/proc/self/mountinfo".into(),
+            sys: path("HDDCTL_SYSFS", "/sys"),
+            mountinfo: path("HDDCTL_MOUNTINFO", "/proc/self/mountinfo"),
             hdparm: "hdparm".into(),
         }
     }
@@ -73,7 +82,7 @@ impl Linux {
                 "--tree",
                 "--paths",
                 "--output",
-                "PATH,TYPE,SERIAL,MAJ:MIN,RO",
+                "PATH,TYPE,SERIAL,UUID,LABEL,MAJ:MIN,RO",
             ],
         )?;
         parse_disks(&bytes)
@@ -205,14 +214,26 @@ fn parse_disks(bytes: &[u8]) -> Result<Vec<Block>> {
     let mut disks: Vec<_> = serde_json::from_slice::<Lsblk>(bytes)?
         .blockdevices
         .into_iter()
-        .filter(|device| device.kind == "disk")
+        .filter_map(|mut disk| {
+            for value in [&mut disk.serial, &mut disk.uuid, &mut disk.label] {
+                *value = value
+                    .take()
+                    .map(|text| text.trim().to_owned())
+                    .filter(|text| !text.is_empty());
+            }
+            let filesystem_loop = disk.kind == "loop" && (disk.uuid.is_some() || disk.label.is_some());
+            (disk.kind == "disk" || filesystem_loop).then_some(disk)
+        })
         .collect();
     for disk in &mut disks {
-        disk.serial = disk
-            .serial
-            .take()
-            .map(|serial| serial.trim().to_owned())
-            .filter(|serial| !serial.is_empty());
+        for child in &mut disk.children {
+            for value in [&mut child.serial, &mut child.uuid, &mut child.label] {
+                *value = value
+                    .take()
+                    .map(|text| text.trim().to_owned())
+                    .filter(|text| !text.is_empty());
+            }
+        }
     }
     Ok(disks)
 }
@@ -386,6 +407,8 @@ mod tests {
             path: "/dev/sda".into(),
             kind: "disk".into(),
             serial: Some("SERIAL".into()),
+            uuid: None,
+            label: None,
             number: "8:0".into(),
             ro: false,
             children: vec![],
@@ -497,6 +520,8 @@ esac
                 path: device.into(),
                 kind: "disk".into(),
                 serial: Some(serial.into()),
+                uuid: None,
+                label: None,
                 number: number.into(),
                 ro: false,
                 children: Vec::new(),
