@@ -6,7 +6,7 @@ pub use linux::{LinuxHost, lock_apply, lock_watch};
 use crate::devices::{Block, Mount};
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt::{self, Display, Formatter};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -37,6 +37,10 @@ pub struct Pool {
     pub intake_mount_root: PathBuf,
     #[serde(default)]
     pub scrub: crate::scrub::Settings,
+    #[serde(default = "default_views")]
+    pub views: PathBuf,
+    #[serde(default)]
+    pub view_studios: BTreeMap<String, String>,
     #[serde(default)]
     pub drives: Vec<Drive>,
 }
@@ -55,6 +59,10 @@ pub struct Drive {
 
 fn default_intake_mount_root() -> PathBuf {
     "/mnt/hddctl".into()
+}
+
+fn default_views() -> PathBuf {
+    "views".into()
 }
 
 fn default_catalog() -> PathBuf {
@@ -84,6 +92,7 @@ impl Pool {
         pool.validate()?;
         let directory = path.parent().unwrap_or_else(|| Path::new(""));
         pool.catalog = directory.join(pool.catalog);
+        pool.views = directory.join(pool.views);
         pool.playback_state = directory.join(pool.playback_state);
         ensure!(
             pool.catalog != pool.playback_state,
@@ -252,7 +261,9 @@ pub fn plan(pool: &Pool, host: &impl Host, cold: &HashSet<String>) -> Result<Pla
         let state = match disk {
             Ok(None) => State::Missing,
             Ok(Some(disk)) if cold.contains(&drive.serial) => {
-                match data_block(disk).and_then(|block| data_mount(drive, disk, block, &mounts)) {
+                match data_block(disk)
+                    .and_then(|block| data_mount(drive, disk, block, &mounts, true))
+                {
                     Ok(None) => State::Cold,
                     Ok(Some(_)) => inspect_drive(drive, disk, &mounts, host)?,
                     Err(error) => State::Blocked(error.to_string()),
@@ -387,6 +398,7 @@ fn data_mount<'a>(
     disk: &Block,
     block: &Block,
     mounts: &'a [Mount],
+    require_writable: bool,
 ) -> Result<Option<&'a Mount>> {
     let current = mount_at(&drive.mount, mounts)?;
     ensure!(
@@ -399,7 +411,7 @@ fn data_mount<'a>(
             mount.number == block.number
                 && mount.filesystem == "ext4"
                 && mount.root == Path::new("/")
-                && mount.writable,
+                && (!require_writable || mount.writable),
             "{} is occupied by an unexpected mount",
             drive.mount.display()
         );
@@ -418,8 +430,25 @@ pub fn mounted_drive<'a>(
     disks: &[Block],
     mounts: &'a [Mount],
 ) -> Result<Option<&'a Mount>> {
+    mounted_data_drive(drive, disks, mounts, true)
+}
+
+pub(crate) fn mounted_readable_drive<'a>(
+    drive: &Drive,
+    disks: &[Block],
+    mounts: &'a [Mount],
+) -> Result<Option<&'a Mount>> {
+    mounted_data_drive(drive, disks, mounts, false)
+}
+
+fn mounted_data_drive<'a>(
+    drive: &Drive,
+    disks: &[Block],
+    mounts: &'a [Mount],
+    require_writable: bool,
+) -> Result<Option<&'a Mount>> {
     if let Some(disk) = matching_disk(drive, disks)? {
-        data_mount(drive, disk, data_block(disk)?, mounts)
+        data_mount(drive, disk, data_block(disk)?, mounts, require_writable)
     } else {
         Ok(None)
     }
@@ -443,7 +472,7 @@ fn inspect_drive<'a>(
             "disk is in use by another block device".into(),
         ));
     }
-    match data_mount(drive, disk, block, mounts) {
+    match data_mount(drive, disk, block, mounts, true) {
         Ok(Some(_)) => return Ok(State::Mounted),
         Ok(None) => {}
         Err(error) => return Ok(State::Blocked(error.to_string())),

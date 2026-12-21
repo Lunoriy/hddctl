@@ -66,7 +66,31 @@ pub struct Release {
     pub episode: Episode,
     pub version: u32,
     pub resolution: Option<u32>,
+    pub source: Option<Source>,
     pub crc32: Option<u32>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Source {
+    BluRay,
+    WebDl,
+    WebRip,
+    Web,
+    Hdtv,
+    Dvd,
+}
+
+impl Source {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::BluRay => "BluRay",
+            Self::WebDl => "WEB-DL",
+            Self::WebRip => "WEBRip",
+            Self::Web => "WEB",
+            Self::Hdtv => "HDTV",
+            Self::Dvd => "DVD",
+        }
+    }
 }
 
 pub(crate) fn is_video(path: &Path) -> bool {
@@ -123,6 +147,7 @@ pub fn parse(path: &Path) -> Option<Release> {
         episode: Episode::parse(captures.name("episode")?.as_str())?,
         version,
         resolution: resolution(tail),
+        source: source(tail),
         crc32: crc_in(tail.as_bytes()),
     })
 }
@@ -137,6 +162,8 @@ fn leading_group(mut body: &str) -> (Option<String>, &str) {
             && !tag.is_empty()
             && !tag.chars().any(char::is_control)
             && resolution(tag).is_none()
+            && studio_value(tag).is_none()
+            && !source(tag).is_some_and(|_| SOURCE_TAG.is_match(tag))
         {
             group = Some(tag.to_owned());
         }
@@ -175,6 +202,64 @@ fn resolution(tail: &str) -> Option<u32> {
         "8k" => Some(4320),
         _ => None,
     }
+}
+
+fn source(tail: &str) -> Option<Source> {
+    let token = SOURCE.captures(tail)?.get(1)?.as_str().to_ascii_lowercase();
+    let token: String = token.chars().filter(char::is_ascii_alphanumeric).collect();
+    Some(match token.as_str() {
+        "bluray" | "bdrip" | "brrip" | "bdmv" | "bd" => Source::BluRay,
+        "webdl" => Source::WebDl,
+        "webrip" => Source::WebRip,
+        "web" => Source::Web,
+        "hdtv" | "tvrip" => Source::Hdtv,
+        "dvd" | "dvdrip" => Source::Dvd,
+        _ => return None,
+    })
+}
+
+const SOURCE_NAMES: &str = r"blu[ ._-]?ray|bd(?:rip|mv)?|brrip|web[ ._-]?dl|web[ ._-]?rip|web|hdtv|tvrip|dvd(?:[ ._-]?rip)?";
+static SOURCE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(&format!(
+        r"(?i)(?:^|[^a-z0-9])({SOURCE_NAMES})(?:$|[^a-z0-9])"
+    ))
+    .unwrap()
+});
+static SOURCE_TAG: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(&format!(r"(?i)^(?:{SOURCE_NAMES})$")).unwrap());
+
+pub fn studio_hint(path: &Path) -> Option<String> {
+    let name = path.file_stem()?.to_str()?;
+    name.split('[')
+        .skip(1)
+        .filter_map(|rest| rest.split_once(']'))
+        .find_map(|(tag, _)| studio_value(tag))
+        .map(str::to_owned)
+}
+
+fn studio_value(tag: &str) -> Option<&str> {
+    let (key, value) = tag.split_once([':', '='])?;
+    let value = value.trim();
+    (key.trim().eq_ignore_ascii_case("studio") && !value.is_empty()).then_some(value)
+}
+
+pub(crate) fn quality(path: &Path) -> (Option<u32>, Option<Source>) {
+    if let Some(release) = parse(path) {
+        return (release.resolution, release.source);
+    }
+    let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) else {
+        return (None, None);
+    };
+    let tags = stem
+        .split(['[', '('])
+        .skip(1)
+        .filter_map(|part| part.split_once([']', ')']).map(|(tag, _)| tag));
+    let (mut height, mut kind) = (None, None);
+    for tag in tags {
+        height = height.or_else(|| resolution(tag));
+        kind = kind.or_else(|| source(tag));
+    }
+    (height, kind)
 }
 
 pub fn crc32_tag(path: &Path) -> Option<u32> {

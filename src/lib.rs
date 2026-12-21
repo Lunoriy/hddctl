@@ -14,4 +14,5 @@ pub mod report;
 pub mod scrub;
 pub mod tui;
 pub mod verify;
+pub mod views;
 pub mod wrapped;

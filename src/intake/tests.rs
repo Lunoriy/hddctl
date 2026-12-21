@@ -49,6 +49,7 @@ impl Host for Fake {
                 root: "/".into(),
                 target: mount.clone(),
                 filesystem: "ext4".into(),
+                source: self.disk.path.clone(),
                 writable: true,
             }),
             Action::CreateMerge(..) | Action::Idle(..) => {}

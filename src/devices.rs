@@ -29,6 +29,7 @@ pub struct Mount {
     pub root: PathBuf,
     pub target: PathBuf,
     pub filesystem: String,
+    pub source: PathBuf,
     pub writable: bool,
 }
 
@@ -295,6 +296,7 @@ fn parse_mounts(bytes: &[u8]) -> Result<Vec<Mount>> {
                 root: unescape_mount_path(fields[3]),
                 target: unescape_mount_path(fields[4]),
                 filesystem: std::str::from_utf8(fields[separator + 1])?.into(),
+                source: unescape_mount_path(fields[separator + 2]),
                 writable: [fields[5], fields[separator + 3]]
                     .iter()
                     .all(|field| field.split(|byte| *byte == b',').any(|flag| flag == b"rw")),

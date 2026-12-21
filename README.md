@@ -21,3 +21,7 @@ For disk intake, install the rule from `contrib/udev/` in `/etc/udev/rules.d/` a
 `watch` records SMART, disk I/O, and playback history. `health` checks SMART trends with `smartctl` and uses the configured ntfy topic for new act alerts. The TUI uses bpftrace when available and falls back to `/proc/diskstats`. `wrapped` summarizes recorded activity for a UTC year.
 
 `fans` writes a fan2go stub. Bind the curve to your fan channels before enabling it. `temp --hottest` prints millidegrees Celsius and exits with an error when no awake drive supplies a reading.
+
+`hddctl views` refreshes a symlink tree beside `pool.toml` at `views/` by default. The views use numbered seasons and recorded playback starts. Add local studio names under `[view_studios]` or rescan files tagged with `user.hddctl.studio`. `catalog.json` lists the cataloged sizes and availability of link targets.
+
+Build with `cargo build --release --features fuse` to serve the tree with `hddctl views --mount`. Refresh it from another terminal with `hddctl views` and stop it with `fusermount3 -u views`. The FUSE directories are read-only. Following a symlink uses the pool's own permissions.

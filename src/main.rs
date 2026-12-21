@@ -5,7 +5,7 @@ use hddctl::devices::Linux;
 use hddctl::playback::{self, unix_now};
 use hddctl::pool::{self, LinuxHost, Pool, mounted_drive};
 use hddctl::tui;
-use hddctl::{catalog, fans, health, intake, integrity, report, scrub, verify, wrapped};
+use hddctl::{catalog, fans, health, intake, integrity, report, scrub, verify, views, wrapped};
 use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -122,6 +122,12 @@ enum Command {
         year: u32,
         #[arg(long)]
         json: bool,
+    },
+    /// Write or refresh the virtual views from the local catalog.
+    Views {
+        /// Serve the read-only FUSE mount in the foreground (requires the fuse feature).
+        #[arg(long)]
+        mount: bool,
     },
     /// Watch disk telemetry and file reads.
     Tui,
@@ -330,6 +336,7 @@ fn main() -> Result<ExitCode> {
             }
         }
         Command::Fans { .. } => unreachable!("handled without loading the pool"),
+        Command::Views { mount } => views::refresh(&config, mount)?,
         Command::Tui => tui::run(config)?,
     }
     Ok(ExitCode::SUCCESS)

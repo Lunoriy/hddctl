@@ -79,6 +79,7 @@ fn mount(id: u64, number: &str, path: &Path, filesystem: &str) -> Mount {
         target: path.into(),
         root: "/".into(),
         filesystem: filesystem.into(),
+        source: "/dev/fixture".into(),
         writable: true,
     }
 }

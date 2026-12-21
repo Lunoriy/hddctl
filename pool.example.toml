@@ -1,5 +1,6 @@
 merged = "/srv/anime"
 catalog = "catalog.sqlite3"
+views = "views"
 # Keep idle cataloged disks off the pool on apply. 0 disables the idle rule.
 cold_shelf_days = 30
 binge_cache = false
@@ -19,3 +20,7 @@ mount = "/mnt/anime/d1"
 # ATA hdparm -S code. 120 is 10 minutes. 0 disables the timer.
 idle_timeout = 120
 prepare = false
+
+# Optional studio names for releases without an explicit studio tag.
+# [view_studios]
+# Frieren = "Madhouse"

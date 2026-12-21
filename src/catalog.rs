@@ -1,9 +1,12 @@
 mod safety;
 mod search;
 mod telemetry;
+mod views;
 pub(crate) use safety::{Progress, VerificationFile};
 pub use search::{find, shelf_list};
 pub(crate) use telemetry::{IoInterval, PlaybackInterval, SmartAttribute, SmartSample};
+pub use views::ViewAvailability;
+pub(crate) use views::ViewSnapshot;
 
 use crate::names::{self, Episode, MAX_EPISODE};
 use crate::playback::habit::{LocalTime, Sample};
@@ -360,8 +363,8 @@ impl Catalog {
         let mut count = 0;
         {
             let mut insert = tx.prepare(
-                "INSERT INTO files (serial, path, show, episode, size, mtime, mtime_nsec, show_key, season, filename_key, release_group, group_key)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                "INSERT INTO files (serial, path, show, episode, size, mtime, mtime_nsec, show_key, season, filename_key, release_group, group_key, studio)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
             )?;
             for entry in WalkDir::new(root)
                 .follow_links(false)
@@ -376,6 +379,10 @@ impl Catalog {
                 let release = names::parse(entry.path());
                 let release = release.as_ref();
                 let group = release.and_then(|release| release.group.as_deref());
+                let studio = xattr::get(entry.path(), views::STUDIO_XATTR)
+                    .ok()
+                    .flatten()
+                    .and_then(|bytes| String::from_utf8(bytes).ok());
                 insert.execute(params![
                     drive.serial,
                     path,
@@ -389,6 +396,10 @@ impl Catalog {
                     filename_key(entry.path()),
                     group,
                     group.map(names::show_key),
+                    studio
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|studio| !studio.is_empty()),
                 ])?;
                 count += 1;
             }
@@ -421,7 +432,7 @@ fn path_from(bytes: Vec<u8>) -> PathBuf {
 }
 
 fn migrate(db: &mut Connection) -> Result<()> {
-    const VERSION: u32 = 3;
+    const VERSION: u32 = 4;
     let version: u32 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
     ensure!(
         version <= VERSION,
@@ -487,6 +498,16 @@ fn migrate(db: &mut Connection) -> Result<()> {
     }
     if version < 3 {
         tx.execute_batch(TELEMETRY_SCHEMA)?;
+    }
+    if version < 4 {
+        tx.execute_batch(
+            "ALTER TABLE files ADD COLUMN studio TEXT;
+             CREATE TABLE view_disk_status (
+                 serial TEXT PRIMARY KEY,
+                 availability TEXT NOT NULL,
+                 observed_at INTEGER NOT NULL
+             );",
+        )?;
         tx.pragma_update(None, "user_version", VERSION)?;
     }
     tx.commit()?;

@@ -6,11 +6,15 @@ rust-version = "1.89"
 license = "GPL-2.0-only"
 description = "Manage a sleeping JBOD anime library on Linux"
 
+[features]
+fuse = ["dep:fuser"]
+
 [dependencies]
 anyhow = "1"
 blake3 = "1"
 clap = { version = "4.5", features = ["derive"] }
 crc32fast = "1"
+fuser = { version = "0.16", default-features = false, features = ["abi-7-31"], optional = true }
 libc = "0.2"
 ratatui = "0.29"
 regex = "1"
