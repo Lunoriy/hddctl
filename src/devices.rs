@@ -368,7 +368,7 @@ fn decode_udev(value: &str) -> String {
     String::from_utf8_lossy(&decoded).into_owned()
 }
 
-fn parse_spin(bytes: &[u8]) -> Spin {
+pub(crate) fn parse_spin(bytes: &[u8]) -> Spin {
     String::from_utf8_lossy(bytes)
         .lines()
         .filter_map(|line| line.trim().strip_prefix("drive state is:"))

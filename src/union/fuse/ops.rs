@@ -4,6 +4,7 @@ use fuser::{
     ReplyOpen, ReplyStatfs, ReplyWrite, ReplyXattr, Request, TimeOrNow,
 };
 use std::ffi::OsStr;
+use std::path::Path;
 use std::time::SystemTime;
 
 impl Filesystem for PoolFs {
@@ -65,6 +66,17 @@ impl Filesystem for PoolFs {
 
     fn readlink(&mut self, req: &Request<'_>, ino: u64, reply: ReplyData) {
         self.readlink_inner(req, ino, reply);
+    }
+
+    fn symlink(
+        &mut self,
+        _: &Request<'_>,
+        parent: u64,
+        name: &OsStr,
+        target: &Path,
+        reply: ReplyEntry,
+    ) {
+        self.symlink_inner(parent, name, target, reply);
     }
 
     fn mkdir(
