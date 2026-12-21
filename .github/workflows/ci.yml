@@ -48,14 +48,17 @@ jobs:
       - name: Build integration suite with FUSE
         run: cargo test --locked --features fuse --test integration --no-run
       - name: Trace the loop selftest
+        timeout-minutes: 2
         run: |
           for check in fuse views; do
             args=()
             if [ "$check" = fuse ]; then args=(--size-bytes 1048699); fi
             trace="$RUNNER_TEMP/$check.trace"
-            sudo timeout --kill-after=3s 12s strace -f -tt -o "$trace" -e trace=execve,openat,ioctl,futex,mount,umount2,wait4,read,write -e raw=read,write "$CARGO_TARGET_DIR/debug/hddctl" selftest "$check" "${args[@]}" || true
+            sudo timeout --kill-after=3s 12s strace -f -tt -o "$trace" -e trace=execve,openat,ioctl,futex,mount,umount2,wait4,read,write -e raw=read,write "$CARGO_TARGET_DIR/debug/hddctl" selftest "$check" "${args[@]}" </dev/null >"$trace.output" 2>&1 &
+            sleep 5
             sudo tail -n 55 "$trace" | python3 -c 'import sys; print("::error title=" + sys.argv[1] + " trace::" + sys.stdin.read().replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A"))' "$check"
           done
+          exit 1
       - name: Run integration suite as root
         timeout-minutes: 4
         run: |
