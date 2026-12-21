@@ -1,0 +1,51 @@
+# Configuration
+
+[Back to README](../README.md)
+
+Copy `pool.example.toml` to `pool.toml` and list each disk by serial. Relative paths resolve beside the config file. The default path is `./pool.toml`; pass `--config FILE` to use another path, such as `/etc/hddctl/pool.toml`. See `contrib/udev/` for the intake rule and service.
+
+## Top-level keys
+
+| Key | Meaning |
+| --- | --- |
+| `merged` | Path to the merged pool view. Required. |
+| `catalog` | Catalog database file. Default `catalog.sqlite3`. |
+| `views` | Symlink view tree path. Default `views`. |
+| `cold_shelf_days` | Days before idle cataloged disks leave the pool on apply. Default `30`. Set `0` to disable the idle rule. |
+| `binge_cache` | When `true`, `watch` prefetches coming episodes. Default `false`. |
+| `playback_state` | Playback state file. Default `playback-state.json`. |
+| `habit_spin_up` | When `true`, `watch` wakes disks before your usual viewing time. Default `false`. |
+| `ntfy_topic` | ntfy URL for health alerts and intake requests. Optional. |
+| `intake_mount_root` | Parent directory for drives added by intake. Default `/mnt/hddctl`. |
+
+## Scrub settings
+
+`[scrub]` sets `rate_mbps` (default `25`) and `cycle_days` (default `28`).
+
+## FUSE settings
+
+For the built-in FUSE pool, set `[fuse]` keys `enabled`, `allocation = "most-free"`, `read_only`, and `hide_branches`. Then mount it with `hddctl --config pool.toml mount`.
+
+The defaults are `enabled = false`, `allocation = "most-free"`, `read_only = false`, and `hide_branches = true`.
+
+## Drives
+
+Add one `[[drives]]` table for each disk.
+
+| Key | Meaning |
+| --- | --- |
+| `name` | Short drive name. |
+| `serial` | Disk serial number. |
+| `mount` | Mount path for the disk. |
+| `uuid` | Optional disk UUID. |
+| `label` | Optional filesystem label. |
+| `prepare` | Allow formatting a signature-free disk after `--prepare SERIAL` confirms it. Default `false`. |
+| `idle_timeout` | ATA `hdparm -S` code. Default `120` (10 minutes). Set `0` to disable the timer. `254` is invalid. |
+
+## View studios
+
+`[view_studios]` maps show names to studios for releases without an explicit studio tag. For example: `Frieren = "Madhouse"`.
+
+## Runtime tools
+
+Linux tools used at runtime: `mergerfs`, `hdparm`, `lsblk`, `mount`, `umount`, `mkfs.ext4`, `wipefs`, `smartctl`, and `fusermount3` for FUSE views.
