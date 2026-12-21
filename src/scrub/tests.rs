@@ -43,6 +43,8 @@ fn persists_a_per_disk_cursor_and_spreads_work_across_days() -> Result<()> {
     let drive = Drive {
         name: "d1".into(),
         serial: "A".into(),
+        uuid: None,
+        label: None,
         mount: "/d1".into(),
         prepare: false,
         idle_timeout: 120,

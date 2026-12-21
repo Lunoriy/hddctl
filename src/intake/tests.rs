@@ -75,6 +75,8 @@ fn host() -> Fake {
             path: "/dev/sdz".into(),
             kind: "disk".into(),
             serial: Some("FAKE-123".into()),
+            uuid: None,
+            label: None,
             number: "65:144".into(),
             ro: false,
             children: Vec::new(),

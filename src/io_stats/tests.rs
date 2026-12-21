@@ -5,6 +5,8 @@ fn disk(serial: &str, number: &str) -> Block {
         path: "/dev/sda".into(),
         kind: "disk".into(),
         serial: Some(serial.into()),
+        uuid: None,
+        label: None,
         number: number.into(),
         ro: false,
         children: Vec::new(),
@@ -79,17 +81,13 @@ fn falls_back_to_whole_disk_sector_deltas_and_bounds_history() -> Result<()> {
     sampler.bpf = Some(stream);
     fs::write(
         &stats,
-        "8 0 sda 12 0 100 5 9 0 80 4 0 12 9
-8 1 sda1 12 0 100 5 9 0 80 4 0 12 9
-",
+        "8 0 sda 12 0 100 5 9 0 80 4 0 12 9\n8 1 sda1 12 0 100 5 9 0 80 4 0 12 9\n",
     )?;
     sampler.tick_from(&pool, &disks, &stats);
     assert!(sampler.bpf.is_none());
     fs::write(
         &stats,
-        "8 0 sda 16 0 112 5 11 0 86 4 0 12 9
-8 1 sda1 16 0 112 5 11 0 86 4 0 12 9
-",
+        "8 0 sda 16 0 112 5 11 0 86 4 0 12 9\n8 1 sda1 16 0 112 5 11 0 86 4 0 12 9\n",
     )?;
     let frame = sampler.tick_from(&pool, &disks, &stats);
     assert_eq!(frame.source, Source::Diskstats);
@@ -106,8 +104,7 @@ fn falls_back_to_whole_disk_sector_deltas_and_bounds_history() -> Result<()> {
     assert_eq!(sampler.heat.history["A"].len(), HISTORY);
     fs::write(
         &stats,
-        "8 0 sda 1 0 1 0 1 0 1 0 0 0 0
-",
+        "8 0 sda 1 0 1 0 1 0 1 0 0 0 0\n",
     )?;
     assert_eq!(
         sampler.tick_from(&pool, &disks, &stats).history["A"].back(),
