@@ -60,7 +60,7 @@ jobs:
           suite_status=${PIPESTATUS[0]}
           status=$((selftest_status != 0 ? selftest_status : suite_status))
           if [ "$status" -ne 0 ]; then
-            while IFS= read -r line || [ -n "$line" ]; do echo "::error title=integration::$line"; done < <(grep -B 2 -A 10 'panicked at tests/support/migrate.rs' integration.log | head -n 10)
+            while IFS= read -r line || [ -n "$line" ]; do echo "::error title=integration::$line"; done < <(tail -n 40 integration.log)
           fi
           exit "$status"
 
@@ -72,7 +72,7 @@ jobs:
         run: docker build -t hddctl:ci .
       - name: Report image size
         run: |
-          bytes=$(docker image inspect --format '{{.Size}}' hddctl:ci | head -n 1 )
+          bytes=$(docker image inspect --format '{{.Size}}' hddctl:ci)
           echo "hddctl:ci image size: ${bytes} bytes"
           echo "::notice title=Docker image size::${bytes} bytes"
           echo "### Docker image size: ${bytes} bytes" >> "$GITHUB_STEP_SUMMARY"

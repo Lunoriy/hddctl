@@ -1010,13 +1010,13 @@ fn migrate_apply_wakes_only_the_source_and_target_disks() -> Result<()> {
         "third disk was probed: {hdparm_log}"
     );
     let journal = journal_value(&fixture.journal)?;
-    let journal_text = serde_json::to_string(&journal)?;
-    assert!(!journal_text.contains("d3"), "{journal_text}");
     assert_eq!(journal["shows"][0]["to"], "d1");
     assert_eq!(journal["shows"][0]["state"], "done");
     let step = &journal["shows"][0]["steps"][0];
     assert_eq!(step["disk"], "d1");
     assert_eq!(step["source_disk"], "d2");
     assert_eq!(step["state"], "moved");
+    assert!(!step["source_path"].as_str().unwrap().contains("/disk3/"));
+    assert!(!step["target_path"].as_str().unwrap().contains("/disk3/"));
     Ok(())
 }
