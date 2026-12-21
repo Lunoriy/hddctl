@@ -1,4 +1,5 @@
 use std::fs::OpenOptions;
+use std::io::{Seek, SeekFrom};
 use std::sync::mpsc;
 
 const FAULT_RELATIVE: &str = "anime/Show/episode.mkv";
@@ -632,6 +633,7 @@ fn fuse_dm_flakey_write_fails_marks_branch_and_recovers() -> Result<()> {
 
     fault_script_run(&root, &["flakey-up", &name])?;
     let mut handle = handle;
+    handle.seek(SeekFrom::Start(0))?;
     handle.write_all(b"after recovery")?;
     handle.sync_all()?;
     drop(handle);
