@@ -51,6 +51,7 @@ pub fn refresh_quiet(pool: &Pool, drive: &Drive) {
     }
 }
 
+#[cfg(feature = "fuse")]
 pub(crate) fn refresh_all_awake(pool: &Pool) {
     let linux = Linux::default();
     for drive in &pool.drives {
