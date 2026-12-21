@@ -17,8 +17,7 @@ optdepends=(
   'smartmontools: SMART health reports'
 )
 source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
-# Replace with the checksum of the tagged tarball (run updpkgsums).
-sha256sums=('REPLACE_WITH_SHA256')
+sha256sums=('a38f31f9130f778c1af06a512edda4416c51bdf5c68176c33ffbe5865a466505')
 
 build() {
   cd "$srcdir/$pkgname-$pkgver"
