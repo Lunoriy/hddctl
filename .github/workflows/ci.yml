@@ -24,6 +24,28 @@ jobs:
       - name: Check PKGBUILDs
         run: bash -n contrib/aur/PKGBUILD contrib/aur/hddctl-git/PKGBUILD
 
+  integration:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.89.0
+      - name: Install integration tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends e2fsprogs util-linux fuse3 hdparm
+          sudo modprobe fuse || true
+          sudo modprobe loop || true
+          ls -l /dev/fuse /dev/loop-control || true
+      - name: Build integration suite with FUSE
+        run: cargo test --locked --features fuse --test integration --no-run
+      - name: Run integration suite as root
+        run: |
+          binary=$(find target/debug/deps -maxdepth 1 -type f -executable -name 'integration-*' | head -n 1)
+          test -n "$binary"
+          sudo env HDDCTL_REQUIRE_INTEGRATION=1 "$binary" --nocapture --test-threads=1
+
   docker:
     runs-on: ubuntu-latest
     steps:

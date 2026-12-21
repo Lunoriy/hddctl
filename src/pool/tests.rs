@@ -88,6 +88,8 @@ fn disk(serial: &str, node: &str, number: &str) -> Block {
     Block {
         path: node.into(),
         serial: Some(serial.into()),
+        uuid: None,
+        label: None,
         number: number.into(),
         ro: false,
         kind: "disk".into(),
