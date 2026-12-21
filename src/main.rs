@@ -5,8 +5,10 @@ use hddctl::devices::Linux;
 use hddctl::playback::{self, unix_now};
 use hddctl::pool::{self, LinuxHost, Pool, mounted_drive};
 use hddctl::tui;
+use hddctl::{integrity, report};
 use std::io::{self, Write};
 use std::path::PathBuf;
+use std::process::ExitCode;
 
 #[derive(Parser)]
 #[command(version, about)]
@@ -39,7 +41,36 @@ enum Command {
     /// Update the catalog from a configured drive's mount.
     Scan { drive: String },
     /// Report what would be lost if a configured drive failed.
-    Lose { drive: String },
+    Lose {
+        drive: String,
+        /// Write the report as JSON to stdout.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Find alternate releases of the same episode.
+    Dupes {
+        /// Write the report as JSON to stdout.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Find missing episodes by show and season.
+    Gaps {
+        /// Write the report as JSON to stdout.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Set the expected episode count for a show and season.
+    SetCount {
+        show: String,
+        count: u32,
+        #[arg(long, default_value_t = 1)]
+        season: u32,
+    },
+    /// Check CRC32 tags in release filenames.
+    Crc {
+        #[command(subcommand)]
+        command: CrcCommand,
+    },
     /// Mount one disk that holds the specified show.
     Wake { show: String },
     /// Remove a disk from the merged view and unmount it by request.
@@ -50,8 +81,33 @@ enum Command {
     Tui,
 }
 
-fn main() -> Result<()> {
+#[derive(Subcommand)]
+enum CrcCommand {
+    /// Check a file or all CRC32-tagged entries on mounted cataloged drives.
+    Check {
+        #[arg(required_unless_present = "all", conflicts_with = "all")]
+        path: Option<PathBuf>,
+        #[arg(long)]
+        all: bool,
+        /// Write the report as JSON to stdout.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+fn main() -> Result<ExitCode> {
     let cli = Cli::parse();
+    if let Command::Crc {
+        command:
+            CrcCommand::Check {
+                path: Some(path),
+                json,
+                ..
+            },
+    } = &cli.command
+    {
+        return write_crc(&[integrity::check_path(path)], *json);
+    }
     let config = Pool::load(&cli.config)?;
     match cli.command {
         Command::Plan | Command::Apply { dry_run: true, .. } => {
@@ -88,10 +144,51 @@ fn main() -> Result<()> {
             })?;
             println!("Cataloged {count} files on {}.", drive.name);
         }
-        Command::Lose { drive } => {
+        Command::Lose { drive, json } => {
             let drive = config.drive(&drive)?;
-            let catalog = Catalog::open_read_only(&config.catalog)?;
-            print!("{}", catalog.lose(&config, drive)?);
+            let snapshot = Catalog::open_read_only(&config.catalog)?.snapshot()?;
+            let loss = report::loss(&snapshot, &config, drive)?;
+            let output = loss.write_redownload(&config.catalog, unix_now()?)?;
+            if json {
+                report::write_json(&loss, io::stdout().lock())?;
+                eprintln!("Re-download list: {}", output.display());
+            } else {
+                print!("{loss}");
+                println!("Re-download list: {}", output.display());
+            }
+        }
+        Command::Dupes { json } => {
+            let snapshot = Catalog::open_read_only(&config.catalog)?.snapshot()?;
+            let groups = report::dupes(&snapshot, &config);
+            if json {
+                report::write_json(&groups, io::stdout().lock())?;
+            } else {
+                report::write_dupes(&groups, io::stdout().lock())?;
+            }
+        }
+        Command::Gaps { json } => {
+            let snapshot = Catalog::open_read_only(&config.catalog)?.snapshot()?;
+            let groups = report::gaps(&snapshot, &config);
+            if json {
+                report::write_json(&groups, io::stdout().lock())?;
+            } else {
+                report::write_gaps(&groups, io::stdout().lock())?;
+            }
+        }
+        Command::SetCount {
+            show,
+            count,
+            season,
+        } => {
+            let catalog = Catalog::open_write(&config.catalog)?;
+            catalog.set_count(&show, season, count)?;
+            println!("{} S{season:02}: expecting {count} episodes.", show.trim());
+        }
+        Command::Crc {
+            command: CrcCommand::Check { json, .. },
+        } => {
+            let snapshot = Catalog::open_read_only(&config.catalog)?.snapshot()?;
+            return write_crc(&integrity::check_pool(&snapshot, &config)?, json);
         }
         Command::Wake { show } => {
             let _lock = pool::lock_apply()?;
@@ -121,7 +218,25 @@ fn main() -> Result<()> {
         Command::Watch => playback::watch(&config)?,
         Command::Tui => tui::run(config)?,
     }
-    Ok(())
+    Ok(ExitCode::SUCCESS)
+}
+
+fn write_crc(checks: &[integrity::Check], json: bool) -> Result<ExitCode> {
+    if json {
+        report::write_json(&checks, io::stdout().lock())?;
+    } else {
+        integrity::write_checks(checks, io::stdout().lock())?;
+    }
+    Ok(
+        if checks
+            .iter()
+            .all(|check| check.status == integrity::Status::Ok)
+        {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        },
+    )
 }
 
 fn cold_serials(config: &Pool) -> Result<std::collections::HashSet<String>> {

@@ -9,3 +9,7 @@ Copy `pool.example.toml` to `pool.toml` and enter your serials and mount paths. 
 Run `hddctl watch` as root to track opens on the merged view. After 30 idle days by default, `apply` leaves unmounted cataloged disks on the cold shelf. Use `wake <show>` to mount one disk for a show and `shelve <drive>` to put it back manually.
 
 Enable `binge_cache` to advise read-ahead for the next two episodes on already active mounts. Enable `habit_spin_up` to wake one likely disk before a consistent weekday viewing window.
+
+`dupes`, `gaps`, and `lose` support `--json`. Episode numbers without a season use season 1. Set an expected count with `set-count` and use `--season` for another season. Loss reports save a dated re-download list beside the catalog. A separate encode can keep an episode available while its lost release still needs re-downloading. File copies match by cataloged size and a shared path, anime filename, or CRC32 tag.
+
+`crc check` compares a file with its filename tag. `crc check --all` checks tagged catalog entries and reports unmounted disks.

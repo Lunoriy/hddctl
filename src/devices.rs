@@ -1,8 +1,10 @@
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
-use std::ffi::{OsStr, OsString};
-use std::fs;
-use std::os::unix::ffi::OsStringExt;
+use std::ffi::{CString, OsStr, OsString};
+use std::fs::{self, File};
+use std::io;
+use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -121,6 +123,29 @@ impl Linux {
         };
         (spin, temperature)
     }
+}
+
+pub(crate) fn open_beneath(root: &File, relative: &Path) -> io::Result<File> {
+    let path = CString::new(relative.as_os_str().as_bytes())?;
+    // SAFETY: zero is a valid initial value for every field of open_how.
+    let mut how: libc::open_how = unsafe { std::mem::zeroed() };
+    how.flags = (libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NONBLOCK) as u64;
+    how.resolve = libc::RESOLVE_BENEATH | libc::RESOLVE_NO_SYMLINKS | libc::RESOLVE_NO_XDEV;
+    // SAFETY: both pointers are live, and root remains open for the call.
+    let fd = unsafe {
+        libc::syscall(
+            libc::SYS_openat2,
+            root.as_raw_fd(),
+            path.as_ptr(),
+            &how,
+            size_of_val(&how),
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: openat2 returned a new descriptor owned by this call.
+    Ok(unsafe { File::from_raw_fd(fd as i32) })
 }
 
 fn parse_disks(bytes: &[u8]) -> Result<Vec<Block>> {

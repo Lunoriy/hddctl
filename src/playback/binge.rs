@@ -1,26 +1,41 @@
 use crate::catalog::{Catalog, EpisodeFile};
-use crate::devices::{Linux, Spin};
+use crate::devices::{Linux, Spin, open_beneath};
+use crate::names::Episode;
 use crate::pool::{Pool, matching_disk, mounted_drive};
 use anyhow::{Context, Result, ensure};
+use serde::Deserialize;
 use std::collections::BTreeMap;
-use std::ffi::CString;
 use std::fs::{self, File};
 use std::io;
-use std::os::fd::{AsRawFd, FromRawFd};
-use std::os::unix::ffi::OsStrExt;
+use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 
 #[derive(Default)]
 pub struct PlayerState {
     path: PathBuf,
-    last_played: BTreeMap<String, String>,
+    last_played: BTreeMap<String, BTreeMap<String, String>>,
 }
 
 impl PlayerState {
     pub fn load(path: &Path) -> Result<Self> {
         let last_played = match fs::read(path) {
-            Ok(bytes) => serde_json::from_slice(&bytes)
-                .with_context(|| format!("parse playback state {}", path.display()))?,
+            Ok(bytes) => {
+                #[derive(Deserialize)]
+                #[serde(untagged)]
+                enum Saved {
+                    Seasons(BTreeMap<String, BTreeMap<String, String>>),
+                    Legacy(BTreeMap<String, String>),
+                }
+                match serde_json::from_slice(&bytes)
+                    .with_context(|| format!("parse playback state {}", path.display()))?
+                {
+                    Saved::Seasons(shows) => shows,
+                    Saved::Legacy(shows) => shows
+                        .into_iter()
+                        .map(|(show, episode)| (show, BTreeMap::from([("1".into(), episode)])))
+                        .collect(),
+                }
+            }
             Err(error) if error.kind() == io::ErrorKind::NotFound => BTreeMap::new(),
             Err(error) => return Err(error).with_context(|| format!("read {}", path.display())),
         };
@@ -30,8 +45,17 @@ impl PlayerState {
         })
     }
 
-    pub fn started(&mut self, show: &str, episode: String, serial: &str) -> Result<Job> {
-        self.last_played.insert(show.to_owned(), episode);
+    pub fn started(
+        &mut self,
+        show: &str,
+        season: u32,
+        episode: Episode,
+        serial: &str,
+    ) -> Result<Job> {
+        self.last_played
+            .entry(show.to_owned())
+            .or_default()
+            .insert(season.to_string(), episode.to_string());
         let directory = self
             .path
             .parent()
@@ -44,7 +68,8 @@ impl PlayerState {
             .with_context(|| format!("save {}", self.path.display()))?;
         Ok(Job {
             show: show.into(),
-            after: self.last_played[show].clone(),
+            season,
+            after: episode,
             serial: serial.into(),
         })
     }
@@ -52,7 +77,8 @@ impl PlayerState {
 
 pub struct Job {
     show: String,
-    after: String,
+    season: u32,
+    after: Episode,
     serial: String,
 }
 
@@ -88,7 +114,7 @@ impl Job {
         mut advise: impl FnMut(&EpisodeFile) -> Result<bool>,
     ) -> Result<()> {
         let mut first_error = None;
-        for mut copies in catalog.upcoming(pool, &self.show, &self.after)? {
+        for mut copies in catalog.upcoming(pool, &self.show, self.season, &self.after)? {
             copies.sort_by_key(|copy| copy.serial != self.serial);
             for copy in &copies {
                 match advise(copy) {
@@ -106,30 +132,14 @@ impl Job {
 
 fn advise_file(root: &Path, relative: &Path) -> Result<bool> {
     let root = File::open(root)?;
-    let path = CString::new(relative.as_os_str().as_bytes())?;
-    // SAFETY: zero is a valid initial value for every field of open_how.
-    let mut how: libc::open_how = unsafe { std::mem::zeroed() };
-    how.flags = (libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NONBLOCK) as u64;
-    how.resolve = libc::RESOLVE_BENEATH | libc::RESOLVE_NO_SYMLINKS | libc::RESOLVE_NO_XDEV;
-    // SAFETY: both pointers are live, and root remains open for the call.
-    let fd = unsafe {
-        libc::syscall(
-            libc::SYS_openat2,
-            root.as_raw_fd(),
-            path.as_ptr(),
-            &how,
-            size_of_val(&how),
-        )
-    };
-    if fd < 0 {
-        let error = io::Error::last_os_error();
-        if error.kind() == io::ErrorKind::NotFound {
-            return Ok(false);
+    let file = match open_beneath(&root, relative) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => {
+            return Err(error)
+                .with_context(|| format!("open {} for cache advice", relative.display()));
         }
-        return Err(error).with_context(|| format!("open {} for cache advice", relative.display()));
-    }
-    // SAFETY: openat2 returned a new descriptor owned by this call.
-    let file = unsafe { File::from_raw_fd(fd as i32) };
+    };
     let metadata = file.metadata()?;
     ensure!(
         metadata.is_file(),
@@ -193,9 +203,14 @@ mod tests {
         catalog.scan(&pool.drives[0], &one, || Ok(()))?;
         catalog.scan(&pool.drives[1], &two, || Ok(()))?;
         let state_file = dir.path().join("playback.json");
+        fs::write(&state_file, r#"{"Frieren":"97"}"#)?;
         let mut player = PlayerState::load(&state_file)?;
-        let job = player.started("Frieren", "98".into(), "A")?;
-        assert_eq!(PlayerState::load(&state_file)?.last_played["Frieren"], "98");
+        assert_eq!(player.last_played["Frieren"]["1"], "97");
+        let job = player.started("Frieren", 1, Episode::parse("98").unwrap(), "A")?;
+        assert_eq!(
+            PlayerState::load(&state_file)?.last_played["Frieren"]["1"],
+            "98"
+        );
         let mut requested = Vec::new();
         job.for_next(&pool, &catalog, |copy| {
             let root = if copy.serial == "A" { &one } else { &two };

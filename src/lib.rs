@@ -1,7 +1,10 @@
 mod activity;
 pub mod catalog;
 pub mod devices;
+pub mod integrity;
+pub mod names;
 pub mod playback;
 pub mod pool;
+pub mod report;
 pub mod tui;
 pub mod verify;

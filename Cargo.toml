@@ -9,6 +9,7 @@ description = "Manage a sleeping JBOD anime library on Linux"
 [dependencies]
 anyhow = "1"
 clap = { version = "4.5", features = ["derive"] }
+crc32fast = "1"
 libc = "0.2"
 ratatui = "0.29"
 regex = "1"

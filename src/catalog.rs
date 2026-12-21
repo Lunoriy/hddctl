@@ -1,15 +1,12 @@
+use crate::names::{self, Episode, MAX_EPISODE};
 use crate::playback::habit::{LocalTime, Sample};
 use crate::pool::{Drive, Pool};
 use anyhow::{Context, Result, ensure};
-use regex::Regex;
 use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
-use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::fmt::{self, Display, Formatter};
+use std::collections::{BTreeMap, HashSet};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::LazyLock;
 use std::time::Duration;
 use walkdir::WalkDir;
 
@@ -45,17 +42,22 @@ const SCHEMA: &str = "
         local_day INTEGER PRIMARY KEY,
         serial TEXT NOT NULL
     );
-    CREATE INDEX IF NOT EXISTS file_episodes ON files (show, episode, serial)
-        WHERE show IS NOT NULL;
+    CREATE TABLE IF NOT EXISTS expected_counts (
+        show_key TEXT NOT NULL,
+        show TEXT NOT NULL,
+        season INTEGER NOT NULL,
+        episodes INTEGER NOT NULL,
+        PRIMARY KEY (show_key, season)
+    );
 ";
 
 pub struct Catalog(Connection);
 
 impl Catalog {
     pub fn open_write(path: &Path) -> Result<Self> {
-        let db = Connection::open(path).with_context(|| format!("open {}", path.display()))?;
+        let mut db = Connection::open(path).with_context(|| format!("open {}", path.display()))?;
         db.busy_timeout(Duration::from_secs(5))?;
-        db.execute_batch(SCHEMA)?;
+        migrate(&mut db)?;
         Ok(Self(db))
     }
 
@@ -110,11 +112,15 @@ impl Catalog {
 
     pub fn show_disks(&self, show: &str) -> Result<BTreeMap<String, usize>> {
         let mut query = self.0.prepare(
-            "SELECT serial, COUNT(DISTINCT episode) FROM files
-             WHERE show = ?1 COLLATE NOCASE GROUP BY serial",
+            "SELECT serial, COUNT(*) FROM (
+                 SELECT serial, season, episode FROM files
+                 WHERE show_key = ?1 GROUP BY serial, season, episode
+             ) GROUP BY serial",
         )?;
         Ok(query
-            .query_map([show], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .query_map([names::show_key(show)], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })?
             .collect::<rusqlite::Result<_>>()?)
     }
 
@@ -122,7 +128,8 @@ impl Catalog {
         &self,
         pool: &Pool,
         show: &str,
-        after: &str,
+        season: u32,
+        after: &Episode,
     ) -> Result<Vec<Vec<EpisodeFile>>> {
         let configured: HashSet<_> = pool
             .drives
@@ -130,32 +137,98 @@ impl Catalog {
             .map(|drive| drive.serial.as_str())
             .collect();
         let mut query = self.0.prepare(
-            "SELECT episode, serial, path FROM files WHERE show = ?1 COLLATE NOCASE ORDER BY serial, path",
+            "SELECT episode, serial, path FROM files
+             WHERE show_key = ?1 AND season = ?2 ORDER BY serial, path",
         )?;
-        let rows = query.query_map([show], |row| {
+        let rows = query.query_map(params![names::show_key(show), season], |row| {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
                 row.get::<_, Vec<u8>>(2)?,
             ))
         })?;
-        let mut episodes: BTreeMap<String, Vec<EpisodeFile>> = BTreeMap::new();
+        let mut episodes: BTreeMap<Episode, Vec<EpisodeFile>> = BTreeMap::new();
         for row in rows {
-            let (episode, serial, path) = row?;
-            if configured.contains(serial.as_str()) && compare_episode(&episode, after).is_gt() {
+            let (episode, serial, bytes) = row?;
+            if configured.contains(serial.as_str())
+                && let Some(episode) = Episode::parse(&episode)
+                && episode > *after
+            {
                 episodes.entry(episode).or_default().push(EpisodeFile {
                     serial,
-                    path: std::ffi::OsString::from_vec(path).into(),
+                    path: path_from(bytes),
                 });
             }
         }
-        let mut episodes: Vec<_> = episodes.into_iter().collect();
-        episodes.sort_by(|(left, _), (right, _)| compare_episode(left, right));
-        Ok(episodes
-            .into_iter()
-            .take(2)
-            .map(|(_, copies)| copies)
-            .collect())
+        Ok(episodes.into_values().take(2).collect())
+    }
+
+    pub fn set_count(&self, show: &str, season: u32, episodes: u32) -> Result<()> {
+        let show = show.trim();
+        let key = names::show_key(show);
+        ensure!(
+            !key.is_empty() && !show.chars().any(char::is_control),
+            "provide a show title"
+        );
+        ensure!(season <= 999, "season must be between 0 and 999");
+        ensure!(
+            (1..=MAX_EPISODE).contains(&episodes),
+            "episode count must be between 1 and {MAX_EPISODE}"
+        );
+        self.0.execute(
+            "INSERT INTO expected_counts (show_key, show, season, episodes) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(show_key, season) DO UPDATE SET show = excluded.show, episodes = excluded.episodes",
+            params![key, show, season, episodes],
+        )?;
+        Ok(())
+    }
+
+    pub fn snapshot(&self) -> Result<Snapshot> {
+        let tx = self.0.unchecked_transaction()?;
+        let scanned = {
+            let mut query = tx.prepare("SELECT serial FROM scans")?;
+            query
+                .query_map([], |row| row.get(0))?
+                .collect::<rusqlite::Result<_>>()?
+        };
+        let files = {
+            let mut query =
+                tx.prepare("SELECT serial, path, size FROM files ORDER BY serial, path")?;
+            query
+                .query_map([], |row| {
+                    Ok(CatalogFile {
+                        serial: row.get(0)?,
+                        path: path_from(row.get(1)?),
+                        size: row.get(2)?,
+                    })
+                })?
+                .collect::<rusqlite::Result<_>>()?
+        };
+        let has_counts = tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE name = 'expected_counts')",
+            [],
+            |row| row.get::<_, bool>(0),
+        )?;
+        let counts = if has_counts {
+            let mut query = tx.prepare("SELECT show, season, episodes FROM expected_counts")?;
+            query
+                .query_map([], |row| {
+                    Ok(ExpectedCount {
+                        show: row.get(0)?,
+                        season: row.get(1)?,
+                        episodes: row.get(2)?,
+                    })
+                })?
+                .collect::<rusqlite::Result<_>>()?
+        } else {
+            Vec::new()
+        };
+        tx.commit()?;
+        Ok(Snapshot {
+            files,
+            scanned,
+            counts,
+        })
     }
 
     pub(crate) fn record_start(&self, serial: &str, time: LocalTime) -> Result<()> {
@@ -209,8 +282,8 @@ impl Catalog {
         let mut count = 0;
         {
             let mut insert = tx.prepare(
-                "INSERT INTO files (serial, path, show, episode, size, mtime, mtime_nsec)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                "INSERT INTO files (serial, path, show, episode, size, mtime, mtime_nsec, show_key, season)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             )?;
             for entry in WalkDir::new(root)
                 .follow_links(false)
@@ -222,16 +295,18 @@ impl Catalog {
                 }
                 let path = entry.path().strip_prefix(root)?.as_os_str().as_bytes();
                 let metadata = entry.metadata()?;
-                let parsed = episode_from_path(entry.path());
-                let (show, episode) = parsed.unzip();
+                let release = names::parse(entry.path());
+                let release = release.as_ref();
                 insert.execute(params![
                     drive.serial,
                     path,
-                    show,
-                    episode,
+                    release.map(|release| release.show.as_str()),
+                    release.map(|release| release.episode.as_str()),
                     metadata.len(),
                     metadata.mtime(),
-                    metadata.mtime_nsec()
+                    metadata.mtime_nsec(),
+                    release.map(|release| names::show_key(&release.show)),
+                    release.map(|release| release.season)
                 ])?;
                 count += 1;
             }
@@ -244,215 +319,94 @@ impl Catalog {
         tx.commit()?;
         Ok(count)
     }
+}
 
-    pub fn lose(&self, pool: &Pool, lost: &Drive) -> Result<LossReport> {
-        let tx = self.0.unchecked_transaction()?;
-        let known: HashSet<String> = {
-            let mut scans = tx.prepare("SELECT serial FROM scans")?;
-            scans
-                .query_map([], |row| row.get(0))?
-                .collect::<rusqlite::Result<_>>()?
-        };
-        ensure!(
-            known.contains(&lost.serial),
-            "{} has no catalog scan",
-            lost.name
-        );
-        let configured: HashSet<&str> = pool
-            .drives
-            .iter()
-            .map(|drive| drive.serial.as_str())
-            .collect();
-        let missing_scans = pool
-            .drives
-            .iter()
-            .filter(|drive| !known.contains(&drive.serial))
-            .map(|drive| drive.name.clone())
-            .collect();
+fn path_from(bytes: Vec<u8>) -> PathBuf {
+    std::ffi::OsString::from_vec(bytes).into()
+}
 
-        let mut shows: BTreeMap<String, BTreeMap<String, Copies>> = BTreeMap::new();
-        {
-            let mut affected = tx.prepare(
-                "SELECT files.serial, files.show, files.episode FROM files
-                 WHERE files.show IN (SELECT show FROM files WHERE serial = ?1)",
+fn migrate(db: &mut Connection) -> Result<()> {
+    const VERSION: u32 = 1;
+    let version: u32 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    ensure!(
+        version <= VERSION,
+        "catalog schema is newer than this hddctl"
+    );
+    if version == VERSION {
+        return Ok(());
+    }
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let version: u32 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    ensure!(
+        version <= VERSION,
+        "catalog schema is newer than this hddctl"
+    );
+    if version == 0 {
+        tx.execute_batch(SCHEMA)?;
+        tx.execute_batch(
+            "ALTER TABLE files ADD COLUMN show_key TEXT;
+             ALTER TABLE files ADD COLUMN season INTEGER;
+             DROP INDEX IF EXISTS file_episodes;",
+        )?;
+        let mut after = i64::MIN;
+        loop {
+            let rows = {
+                let mut query = tx.prepare(
+                    "SELECT rowid, path FROM files WHERE rowid > ?1 ORDER BY rowid LIMIT 1024",
+                )?;
+                query
+                    .query_map([after], |row| {
+                        Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?))
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?
+            };
+            if rows.is_empty() {
+                break;
+            }
+            let mut update = tx.prepare(
+                "UPDATE files SET show = ?1, episode = ?2, show_key = ?3, season = ?4 WHERE rowid = ?5",
             )?;
-            let rows = affected.query_map([&lost.serial], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                ))
-            })?;
-            for row in rows {
-                let (serial, show, episode) = row?;
-                if !configured.contains(serial.as_str()) {
-                    continue;
-                }
-                let copies = shows.entry(show).or_default().entry(episode).or_default();
-                if serial == lost.serial {
-                    copies.on_lost_drive = true;
-                } else {
-                    copies.on_other_drives = true;
-                }
+            for (id, path) in rows {
+                let release = names::parse(&path_from(path));
+                let release = release.as_ref();
+                update.execute(params![
+                    release.map(|release| release.show.as_str()),
+                    release.map(|release| release.episode.as_str()),
+                    release.map(|release| names::show_key(&release.show)),
+                    release.map(|release| release.season),
+                    id,
+                ])?;
+                after = id;
             }
         }
-        let mut affected = Vec::new();
-        for (name, episodes) in shows {
-            let survives = episodes.values().any(|copies| copies.on_other_drives);
-            let mut gone = Vec::new();
-            let mut retained = Vec::new();
-            for (episode, copies) in episodes {
-                if copies.on_lost_drive {
-                    if copies.on_other_drives {
-                        retained.push(episode);
-                    } else {
-                        gone.push(episode);
-                    }
-                }
-            }
-            sort_episodes(&mut gone);
-            sort_episodes(&mut retained);
-            affected.push(ShowLoss {
-                name,
-                survives,
-                gone,
-                retained,
-            });
-        }
-        let unclassified = {
-            let mut paths = tx.prepare(
-                "SELECT DISTINCT lost.path, other.serial FROM files lost
-                 LEFT JOIN files other ON other.path = lost.path AND other.serial != lost.serial
-                 WHERE lost.serial = ?1 AND lost.show IS NULL ORDER BY lost.path",
-            )?;
-            let rows = paths.query_map([&lost.serial], |row| {
-                Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Option<String>>(1)?))
-            })?;
-            let mut found: BTreeMap<Vec<u8>, bool> = BTreeMap::new();
-            for row in rows {
-                let (path, serial) = row?;
-                let copy = found.entry(path).or_default();
-                *copy |= serial.is_some_and(|serial| configured.contains(serial.as_str()));
-            }
-            found
-                .into_iter()
-                .filter_map(|(path, copy)| (!copy).then_some(path))
-                .collect()
-        };
-        tx.commit()?;
-        Ok(LossReport {
-            affected,
-            missing_scans,
-            unclassified,
-        })
+        tx.execute_batch("CREATE INDEX file_anime ON files (show_key, season, episode, serial) WHERE show_key IS NOT NULL;")?;
+        tx.pragma_update(None, "user_version", VERSION)?;
     }
+    tx.commit()?;
+    Ok(())
 }
 
-pub(crate) fn episode_from_path(path: &Path) -> Option<(&str, String)> {
-    static EPISODE: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(
-            r"^(?:\[[^\]]+\]\s*)*(?P<show>.+?)\s+-\s+(?P<episode>[0-9]{1,5}(?:\.[0-9]+)?)(?:v[0-9]+)?(?:\s+.*|\[.*|\(.*)?$",
-        ).expect("valid episode expression")
-    });
-    let extension = path.extension()?.to_str()?.to_ascii_lowercase();
-    if !["mkv", "mp4", "webm", "avi", "m4v", "ts", "mov"].contains(&extension.as_str()) {
-        return None;
-    }
-    let captures = EPISODE.captures(path.file_stem()?.to_str()?)?;
-    let show = captures.name("show")?.as_str().trim();
-    let number = captures.name("episode")?.as_str();
-    let (whole, fraction) = number.split_once('.').unwrap_or((number, ""));
-    let mut episode = format!("{:02}", whole.parse::<u32>().ok()?);
-    let fraction = fraction.trim_end_matches('0');
-    if !fraction.is_empty() {
-        episode.push('.');
-        episode.push_str(fraction);
-    }
-    (!show.is_empty()).then_some((show, episode))
+pub struct CatalogFile {
+    pub serial: String,
+    pub path: PathBuf,
+    pub size: u64,
 }
 
-fn compare_episode(left: &str, right: &str) -> Ordering {
-    let left_whole = left.split('.').next().unwrap_or_default();
-    let right_whole = right.split('.').next().unwrap_or_default();
-    left_whole
-        .len()
-        .cmp(&right_whole.len())
-        .then_with(|| left.cmp(right))
+pub struct ExpectedCount {
+    pub show: String,
+    pub season: u32,
+    pub episodes: u32,
 }
 
-fn sort_episodes(episodes: &mut [String]) {
-    episodes.sort_by(|left, right| compare_episode(left, right));
+pub struct Snapshot {
+    pub files: Vec<CatalogFile>,
+    pub scanned: HashSet<String>,
+    pub counts: Vec<ExpectedCount>,
 }
 
 pub(crate) struct EpisodeFile {
     pub serial: String,
     pub path: PathBuf,
-}
-
-#[derive(Default)]
-struct Copies {
-    on_lost_drive: bool,
-    on_other_drives: bool,
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub struct ShowLoss {
-    pub name: String,
-    pub survives: bool,
-    pub gone: Vec<String>,
-    pub retained: Vec<String>,
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub struct LossReport {
-    pub affected: Vec<ShowLoss>,
-    pub missing_scans: Vec<String>,
-    pub unclassified: BTreeSet<Vec<u8>>,
-}
-
-impl Display for LossReport {
-    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        if !self.missing_scans.is_empty() {
-            writeln!(
-                f,
-                "Catalog incomplete: no scan for {}. Results reflect known copies.",
-                self.missing_scans.join(", ")
-            )?;
-        }
-        if self.affected.is_empty() && self.unclassified.is_empty() {
-            return writeln!(f, "No cataloged losses.");
-        }
-        for show in &self.affected {
-            let status = if !show.survives {
-                "GONE"
-            } else if !show.gone.is_empty() {
-                "DEGRADED"
-            } else {
-                "FEWER COPIES"
-            };
-            writeln!(f, "{status} {}", show.name)?;
-            if !show.gone.is_empty() {
-                writeln!(f, "  Gone episodes: {}", show.gone.join(", "))?;
-            }
-            if !show.retained.is_empty() {
-                writeln!(
-                    f,
-                    "  Episodes with fewer copies: {}",
-                    show.retained.join(", ")
-                )?;
-            }
-        }
-        if !self.unclassified.is_empty() {
-            writeln!(
-                f,
-                "Unclassified paths without a surviving copy at the same path:"
-            )?;
-            for path in &self.unclassified {
-                writeln!(f, "  {:?}", std::ffi::OsStr::from_bytes(path))?;
-            }
-        }
-        Ok(())
-    }
 }
 
 #[cfg(test)]
@@ -478,29 +432,7 @@ mod tests {
     }
 
     #[test]
-    fn parses_anime_release_filenames() {
-        for (name, expected) in [
-            (
-                "[SubsPlease] Frieren - 12 (1080p) [A1B2C3D4].mkv",
-                Some(("Frieren", "12")),
-            ),
-            (
-                "[Group A][Group B] A - Show - 003.50v2[720p].MKV",
-                Some(("A - Show", "03.5")),
-            ),
-            ("Movie (2024).mkv", None),
-            ("Show - 02.ass", None),
-        ] {
-            let parsed = episode_from_path(Path::new(name));
-            assert_eq!(
-                parsed.as_ref().map(|(show, ep)| (*show, ep.as_str())),
-                expected
-            );
-        }
-    }
-
-    #[test]
-    fn scans_temp_dirs_and_reports_exact_episode_losses() -> Result<()> {
+    fn scans_temp_dirs_and_preserves_file_metadata() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let one = dir.path().join("archive-one");
         let two = dir.path().join("archive-two");
@@ -527,11 +459,9 @@ mod tests {
         let mut catalog = Catalog::open_write(&database)?;
         assert_eq!(catalog.scan(&pool.drives[0], &one, || Ok(()))?, 2);
         assert_eq!(catalog.scan(&pool.drives[1], &two, || Ok(()))?, 5);
-        let report = Catalog::open_read_only(&database)?.lose(&pool, &pool.drives[1])?;
-        assert_eq!(
-            report.to_string(),
-            "FEWER COPIES Backup\n  Episodes with fewer copies: 01\nDEGRADED Frieren\n  Gone episodes: 13\n  Episodes with fewer copies: 12\nGONE Solo\n  Gone episodes: 02\nUnclassified paths without a surviving copy at the same path:\n  \"feature.mkv\"\n"
-        );
+        let snapshot = Catalog::open_read_only(&database)?.snapshot()?;
+        assert_eq!(snapshot.files.len(), 7);
+        assert_eq!(snapshot.scanned, HashSet::from(["S1".into(), "S2".into()]));
 
         let (path, size, mtime): (Vec<u8>, u64, i64) = catalog.0.query_row(
             "SELECT path, size, mtime FROM files WHERE show = 'Solo'",
@@ -577,6 +507,43 @@ mod tests {
     }
 
     #[test]
+    fn upgrades_legacy_catalog_from_saved_paths_without_accessing_disks() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("catalog");
+        let old = Connection::open(&file)?;
+        old.execute_batch(SCHEMA)?;
+        old.execute_batch("DROP TABLE expected_counts")?;
+        let filename = b"[Group] Show S02E05 [1080p].mkv";
+        old.execute(
+            "INSERT INTO files VALUES ('S1', ?1, NULL, NULL, 13, 123, 45)",
+            [filename.as_slice()],
+        )?;
+        let legacy = Catalog::open_read_only(&file)?.snapshot()?;
+        assert!(legacy.counts.is_empty());
+        assert_eq!(legacy.files[0].path.as_os_str().as_bytes(), filename);
+        let catalog = Catalog::open_write(&file)?;
+        assert_eq!(catalog.show_disks("show")?.get("S1"), Some(&1));
+        let entries = catalog.upcoming(&pool(), "Show", 2, &Episode::parse("04").unwrap())?;
+        assert_eq!(
+            entries[0][0].path,
+            Path::new("[Group] Show S02E05 [1080p].mkv")
+        );
+        assert!(
+            catalog
+                .upcoming(&pool(), "Show", 1, &Episode::parse("04").unwrap())?
+                .is_empty()
+        );
+        let stored: (u64, i64, i64) =
+            catalog
+                .0
+                .query_row("SELECT size, mtime, mtime_nsec FROM files", [], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                })?;
+        assert_eq!(stored, (13, 123, 45));
+        Ok(())
+    }
+
+    #[test]
     fn failed_rescan_preserves_snapshot_and_success_removes_old_paths() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let root = dir.path().join("data");
@@ -585,7 +552,7 @@ mod tests {
         let pool = pool();
         let drive = &pool.drives[1];
         let mut catalog = Catalog::open_write(&dir.path().join("catalog"))?;
-        assert!(catalog.lose(&pool, drive).is_err());
+        assert!(!catalog.snapshot()?.scanned.contains(&drive.serial));
         catalog.scan(drive, &root, || Ok(()))?;
         fs::remove_file(root.join("Solo - 01.mkv"))?;
         let checks = std::cell::Cell::new(0);
@@ -595,11 +562,11 @@ mod tests {
             Ok(())
         });
         assert!(failed.is_err());
-        let old_report = catalog.lose(&pool, drive)?;
-        assert_eq!(old_report.affected[0].gone, ["01"]);
-        assert_eq!(old_report.missing_scans, ["d1"]);
+        let snapshot = catalog.snapshot()?;
+        assert_eq!(snapshot.files[0].path, Path::new("Solo - 01.mkv"));
+        assert_eq!(snapshot.scanned, HashSet::from(["S2".into()]));
         assert_eq!(catalog.scan(drive, &root, || Ok(()))?, 0);
-        assert!(catalog.lose(&pool, drive)?.affected.is_empty());
+        assert!(catalog.snapshot()?.files.is_empty());
         Ok(())
     }
 }

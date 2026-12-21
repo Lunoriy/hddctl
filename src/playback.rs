@@ -2,8 +2,9 @@ mod binge;
 pub(crate) mod habit;
 
 use crate::activity::{Notice, Watch};
-use crate::catalog::{Catalog, episode_from_path};
+use crate::catalog::Catalog;
 use crate::devices::Linux;
+use crate::names;
 use crate::pool::{Drive, Pool, lock_watch, merge_mount};
 use anyhow::{Context, Result};
 use std::collections::HashSet;
@@ -101,7 +102,7 @@ impl Playback {
             return Ok(());
         }
         let key = (event.pid, event.path.to_owned());
-        let episode = episode_from_path(event.path);
+        let episode = names::parse(event.path);
         let started =
             event.mask & libc::FAN_ACCESS != 0 && episode.is_some() && !self.active.contains(&key);
         let closed = event.mask & libc::FAN_CLOSE != 0;
@@ -119,10 +120,15 @@ impl Playback {
                 if !closed {
                     self.active.insert(key);
                 }
-                if let Some((show, episode)) = episode
+                if let Some(release) = episode
                     && let Some((state, worker)) = &mut self.player
                 {
-                    let job = state.started(show, episode, &drive.serial)?;
+                    let job = state.started(
+                        &release.show,
+                        release.season,
+                        release.episode,
+                        &drive.serial,
+                    )?;
                     let _ = worker.try_send(job);
                 }
             }
@@ -198,7 +204,10 @@ mod tests {
         event(libc::FAN_CLOSE_NOWRITE, now + 3)?;
         event(libc::FAN_ACCESS, now + 4)?;
         assert!(receive.try_recv().is_ok());
-        assert_eq!(std::fs::read_to_string(state_file)?, r#"{"Frieren":"12"}"#);
+        assert_eq!(
+            std::fs::read_to_string(state_file)?,
+            r#"{"Frieren":{"1":"12"}}"#
+        );
         Ok(())
     }
 }

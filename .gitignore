@@ -3,3 +3,4 @@
 /pool.toml
 /catalog.sqlite3*
 /playback-state.json
+/redownload-????-??-??.txt
