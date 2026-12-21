@@ -21,7 +21,8 @@ fn samples_ata_attributes_and_respects_the_standby_exit() -> Result<()> {
         &smartctl,
         r#"#!/bin/sh
 cd "$(dirname "$0")" || exit 1
-printf '%s\n' "$*" >> args
+printf '%s
+' "$*" >> args
 cat report
 exit "$(cat status)"
 "#,
@@ -62,7 +63,8 @@ exit "$(cat status)"
     assert!(read_smart(smartctl.as_os_str(), &block, 101)?.is_none());
     assert_eq!(
         fs::read_to_string(temp.path().join("args"))?,
-        "-n standby,77 -A -j /dev/sda\n"
+        "-n standby,77 -A -j /dev/sda
+"
         .repeat(2)
     );
     Ok(())
