@@ -7,3 +7,41 @@ include!("support/part6.rs");
 include!("support/part7.rs");
 include!("support/part8.rs");
 include!("support/part9.rs");
+
+#[test]
+fn selftest_checks_fuse_transfer_and_views_and_cleans_up() -> Result<()> {
+    if !loop_ready(&["losetup", "mount", "umount", "lsblk", "blkid", "gzip", "resize2fs", "tune2fs"])
+        || !Path::new("/dev/fuse").exists()
+        || fusermount().is_none()
+        || !cfg!(feature = "fuse")
+    {
+        skip("requires the fuse feature, root, loop and ext4 tools, and /dev/fuse");
+        return Ok(());
+    }
+    let root = tempfile::tempdir()?;
+    let root = root.path().canonicalize()?;
+    for (args, label, details) in [
+        (
+            &["selftest", "fuse", "--size-bytes", "1048699"][..],
+            "fuse",
+            &["1048699 bytes", "SHA-256", "write", "read", "MB/s"][..],
+        ),
+        (&["selftest", "views"][..], "views", &["4 symlinks resolve"][..]),
+    ] {
+        let output = hddctl_command(&root).env("TMPDIR", &root).args(args).output()?;
+        let stdout = String::from_utf8(success(output)?)?;
+        let lines: Vec<_> = stdout.lines().collect();
+        ensure!(lines.len() == 1 && lines[0].starts_with(label) && lines[0].ends_with(" ok"), "{stdout}");
+        for detail in details {
+            ensure!(stdout.contains(detail), "{stdout}");
+        }
+        ensure!(fs::read_dir(&root)?.next().is_none(), "selftest left temporary files");
+        ensure!(
+            Linux::default().mounts()?.iter().all(|mount| !mount.target.starts_with(&root)),
+            "selftest left a mount"
+        );
+        let loops = command_ok(Command::new("losetup").args(["--list", "--noheadings", "--output", "BACK-FILE"]))?;
+        ensure!(!String::from_utf8_lossy(&loops).contains(root.to_str().unwrap()), "selftest left a loop device");
+    }
+    Ok(())
+}

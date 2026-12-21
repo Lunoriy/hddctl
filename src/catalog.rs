@@ -7,6 +7,8 @@ pub use search::{find, shelf_list};
 pub(crate) use telemetry::{IoInterval, PlaybackInterval, SmartAttribute, SmartSample};
 pub use views::ViewAvailability;
 pub(crate) use views::ViewSnapshot;
+#[cfg(feature = "fuse")]
+pub(crate) use views::ViewFile;
 
 use crate::names::{self, Episode, MAX_EPISODE};
 use crate::playback::habit::{LocalTime, Sample};

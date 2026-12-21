@@ -134,6 +134,14 @@ fn prepare_mountpoint(path: &Path) -> Result<()> {
 }
 
 pub(super) fn mount(pool: &Pool) -> Result<()> {
+    session(pool)?.run().context("serve the FUSE pool")
+}
+
+pub(crate) fn mount_background(pool: &Pool) -> Result<fuser::BackgroundSession> {
+    session(pool)?.spawn().context("serve the FUSE pool in the background")
+}
+
+fn session(pool: &Pool) -> Result<Session<PoolFs>> {
     let layout = Layout::from_pool(pool)?;
     let filesystem = PoolFs::open(layout.clone(), pool.drives.clone())?;
     prepare_mountpoint(&pool.merged)?;
@@ -147,12 +155,10 @@ pub(super) fn mount(pool: &Pool) -> Result<()> {
     if layout.read_only {
         options.push(MountOption::RO);
     }
-    let mut session = Session::new(filesystem, &pool.merged, &options).with_context(|| {
+    Session::new(filesystem, &pool.merged, &options).with_context(|| {
         format!(
             "mount FUSE pool at {} (requires /dev/fuse and a FUSE mount helper)",
             pool.merged.display()
         )
-    })?;
-    session.run().context("serve the FUSE pool")?;
-    Ok(())
+    })
 }

@@ -104,3 +104,38 @@ fn anime_commands_work_from_a_local_catalog_and_temp_files() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn selftest_failure_is_reported_on_stdout_and_exits_nonzero() {
+    let temp = tempfile::tempdir().unwrap();
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_hddctl"))
+        .current_dir(temp.path())
+        .args(["selftest", "sampler"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stderr.is_empty());
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(text.lines().count(), 1);
+    assert!(text.starts_with("sampler "));
+    assert!(text.ends_with(" fail\n"));
+}
+
+#[test]
+fn selftest_hardware_checks_skip_cleanly_without_external_tools() {
+    let temp = tempfile::tempdir().unwrap();
+    for check in ["standby", "smart", "sleep-hold"] {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_hddctl"))
+            .current_dir(temp.path())
+            .env("PATH", temp.path())
+            .args(["selftest", check])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(0));
+        assert!(output.stderr.is_empty());
+        let text = String::from_utf8(output.stdout).unwrap();
+        assert_eq!(text.lines().count(), 1);
+        assert!(text.starts_with(&format!("{check} skipped")));
+        assert!(text.ends_with(" warn\n"));
+    }
+}

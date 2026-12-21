@@ -13,6 +13,7 @@ pub mod playback;
 pub mod pool;
 pub mod report;
 pub mod scrub;
+pub mod selftest;
 pub mod systemd;
 pub mod tui;
 pub mod union;

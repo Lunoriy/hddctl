@@ -4,6 +4,7 @@ use hddctl::catalog::Catalog;
 use hddctl::devices::Linux;
 use hddctl::playback::{self, unix_now};
 use hddctl::pool::{self, LinuxHost, Pool, mounted_drive};
+use hddctl::selftest;
 use hddctl::tui;
 use hddctl::{catalog, doctor, fans, health, intake, integrity, report, scrub, systemd, union, verify, views, wrapped};
 use std::io::{self, Write};
@@ -49,6 +50,8 @@ enum Command {
     },
     /// Check the machine and print a read-only checklist of disks, mounts, and config.
     Doctor,
+    /// Exercise disk standby, SMART, the built-in pool, and I/O sampling.
+    Selftest(selftest::Options),
     /// Update the catalog from a configured drive's mount.
     Scan { drive: String },
     /// Report what would be lost if a configured drive failed.
@@ -197,6 +200,9 @@ fn main() -> Result<ExitCode> {
         } else {
             ExitCode::SUCCESS
         });
+    }
+    if let Command::Selftest(options) = &cli.command {
+        return selftest::run(options, &cli.config, &mut io::stdout().lock());
     }
     if let Command::Mount {
         remove_systemd: true,
@@ -375,6 +381,7 @@ fn main() -> Result<ExitCode> {
         Command::Fans { .. } => unreachable!("handled without loading the pool"),
         Command::Views { mount } => views::refresh(&config, mount)?,
         Command::Doctor => unreachable!("doctor is handled before loading the config"),
+        Command::Selftest(_) => unreachable!("selftest loads the config for the selected checks"),
         Command::Tui => tui::run(config)?,
     }
     Ok(ExitCode::SUCCESS)
@@ -400,4 +407,27 @@ fn write_crc(checks: &[integrity::Check], json: bool) -> Result<ExitCode> {
 
 fn cold_serials(config: &Pool) -> Result<std::collections::HashSet<String>> {
     Catalog::cold_serials(&config.catalog, config.cold_shelf_days, unix_now()?)
+}
+
+#[cfg(test)]
+mod selftest_cli_tests {
+    use super::*;
+
+    #[test]
+    fn parses_all_selftest_selectors_and_options() {
+        for args in [
+            &["hddctl", "selftest"][..],
+            &["hddctl", "selftest", "standby", "archive"][..],
+            &["hddctl", "selftest", "standby", "--yes"][..],
+            &["hddctl", "selftest", "smart", "archive"][..],
+            &["hddctl", "selftest", "fuse", "--size-bytes", "4096"][..],
+            &["hddctl", "selftest", "views"][..],
+            &["hddctl", "selftest", "sampler"][..],
+            &["hddctl", "--config", "other.toml", "selftest", "--yes", "sleep-hold"][..],
+        ] {
+            assert!(matches!(Cli::try_parse_from(args).unwrap().command, Command::Selftest(_)));
+        }
+        assert!(Cli::try_parse_from(["hddctl", "selftest", "fuse", "--size-bytes", "0"]).is_err());
+        assert!(Cli::try_parse_from(["hddctl", "selftest", "unknown"]).is_err());
+    }
 }

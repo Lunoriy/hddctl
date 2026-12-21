@@ -233,22 +233,7 @@ impl Layout {
         let generation = tempfile::Builder::new()
             .prefix("tree-")
             .tempdir_in(&self.cache)?;
-        for (relative, node) in &tree.entries {
-            if relative.as_os_str().is_empty() {
-                continue;
-            }
-            let location = generation.path().join(relative);
-            match node {
-                Node::Directory(_) => fs::create_dir(&location)?,
-                Node::Index => symlink(self.snapshot(), location)?,
-                Node::Link(_) => {
-                    let target = tree
-                        .resolve(relative)
-                        .context("view link lost its target")?;
-                    symlink(&target.path, &location)?;
-                }
-            }
-        }
+        write_tree(tree, generation.path(), &self.snapshot())?;
 
         let staging = tempfile::tempdir_in(&self.cache)?;
         let link = staging.path().join("view");
@@ -300,6 +285,62 @@ impl Layout {
         }
         Ok(())
     }
+}
+
+fn write_tree(tree: &Tree, root: &Path, snapshot: &Path) -> Result<()> {
+    for (relative, node) in &tree.entries {
+        if relative.as_os_str().is_empty() {
+            continue;
+        }
+        let location = root.join(relative);
+        match node {
+            Node::Directory(_) => fs::create_dir(&location)?,
+            Node::Index => symlink(snapshot, location)?,
+            Node::Link(_) => {
+                let target = tree.resolve(relative).context("view link lost its target")?;
+                symlink(&target.path, &location)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "fuse")]
+pub(crate) fn selftest_links(pool: &Pool) -> Result<usize> {
+    use crate::catalog::{ViewFile, ViewSnapshot};
+
+    let scratch = tempfile::tempdir_in(&pool.merged)?;
+    let filename = "[Selftest] Sample - 01 (1080p).mkv";
+    let source = scratch.path().join(filename);
+    let bytes = b"hddctl selftest sample";
+    fs::write(&source, bytes)?;
+    let snapshot = ViewSnapshot {
+        files: vec![ViewFile {
+            disk: pool.drives[0].serial.clone(),
+            path: source.strip_prefix(&pool.merged)?.to_owned(),
+            size: bytes.len() as u64,
+            mtime: 0,
+            mtime_nsec: 0,
+            studio: Some("Selftest".into()),
+        }],
+        watched: Default::default(),
+    };
+    let available = BTreeMap::from([(pool.drives[0].serial.clone(), ViewAvailability::Available)]);
+    let manifest = tree::build(pool, &snapshot, &available, true, unix_now()?)?;
+    let links: Vec<_> = manifest.links.iter().map(|link| link.path.clone()).collect();
+    ensure!(links.len() == 4, "expected links in all four view categories");
+    let index = scratch.path().join("manifest.json");
+    fs::write(&index, serde_json::to_vec(&manifest)?)?;
+    let output = scratch.path().join("links");
+    fs::create_dir(&output)?;
+    write_tree(&Tree::from_manifest(manifest)?, &output, &index)?;
+    for relative in &links {
+        let path = output.join(relative);
+        ensure!(fs::read_link(&path)? == source, "unexpected target for {}", relative.display());
+        ensure!(fs::read(&path)? == bytes, "wrong contents through {}", relative.display());
+    }
+    ensure!(fs::read(output.join(tree::INDEX))? == fs::read(index)?, "view index link mismatch");
+    Ok(links.len())
 }
 
 fn resolve_parent(parent: &Path) -> Result<PathBuf> {
