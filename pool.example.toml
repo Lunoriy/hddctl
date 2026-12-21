@@ -4,14 +4,19 @@ views = "views"
 # Keep idle cataloged disks off the pool on apply. 0 disables the idle rule.
 cold_shelf_days = 30
 binge_cache = false
+# Put the cache directory on a fast disk outside the pool.
+binge_cache_path = "binge-cache"
+binge_cache_max_bytes = 17179869184
 playback_state = "playback-state.json"
 habit_spin_up = false
+habit_lead_minutes = 3
 # ntfy_topic = "https://ntfy.example.com/private-topic"
 intake_mount_root = "/mnt/hddctl"
 
 [scrub]
 rate_mbps = 25
 cycle_days = 28
+idle_grace_seconds = 15
 
 [fuse]
 enabled = false

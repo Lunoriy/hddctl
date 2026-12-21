@@ -194,7 +194,19 @@ pub(crate) fn inspect(
     inspect_with(catalog, root, row, repair_missing, &UserXattrs, before_read)
 }
 
+pub(crate) fn inspect_scrub(
+    catalog: &Catalog,
+    root: &File,
+    row: &VerificationFile,
+    before_read: impl FnMut(usize) -> Result<bool>,
+) -> Result<Option<Check>> {
+    inspect_with(catalog, root, row, false, &ScrubXattrs, before_read)
+}
+
 trait Attributes {
+    fn opened(&self, _: &File) -> io::Result<()> {
+        Ok(())
+    }
     fn read(&self, file: &File) -> io::Result<Option<Vec<u8>>>;
     fn create(&self, file: &File, digest: blake3::Hash) -> io::Result<()>;
 }
@@ -211,6 +223,29 @@ impl Attributes for UserXattrs {
     }
 }
 
+struct ScrubXattrs;
+
+impl Attributes for ScrubXattrs {
+    fn opened(&self, file: &File) -> io::Result<()> {
+        use std::os::fd::AsRawFd;
+        // SAFETY: file is open and the zero length covers the whole file.
+        let status =
+            unsafe { libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_RANDOM) };
+        if status != 0 {
+            return Err(io::Error::from_raw_os_error(status));
+        }
+        Ok(())
+    }
+
+    fn read(&self, file: &File) -> io::Result<Option<Vec<u8>>> {
+        UserXattrs.read(file)
+    }
+
+    fn create(&self, file: &File, digest: blake3::Hash) -> io::Result<()> {
+        UserXattrs.create(file, digest)
+    }
+}
+
 fn inspect_with(
     catalog: &Catalog,
     root: &File,
@@ -223,6 +258,9 @@ fn inspect_with(
         return Ok(None);
     }
     let mut file = open_beneath(root, &row.path).context("open cataloged file")?;
+    attributes
+        .opened(&file)
+        .context("configure verifier reads")?;
     let before = file.metadata()?;
     ensure!(before.is_file(), "expected a regular file");
     let (attribute, mut notes, absent, malformed) = match attributes.read(&file) {

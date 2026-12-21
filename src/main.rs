@@ -5,7 +5,11 @@ use hddctl::devices::Linux;
 use hddctl::playback::{self, unix_now};
 use hddctl::pool::{self, LinuxHost, Pool, mounted_drive};
 use hddctl::tui;
-use hddctl::{catalog, doctor, fans, health, intake, integrity, report, scrub, systemd, union, verify, views, wrapped};
+use hddctl::{
+    catalog, doctor, fans, health, intake, integrity, report, scrub, systemd, union, verify, views,
+    wrapped,
+};
+use std::ffi::OsString;
 use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -91,11 +95,14 @@ enum Command {
         #[arg(long)]
         all: bool,
     },
-    /// Scrub active drives at idle I/O priority alongside hddctl watch.
+    /// Scrub awake drives when the pool is idle.
     Scrub {
         /// Run one bounded pass and exit.
         #[arg(long)]
         once: bool,
+        /// Show the current scrub state.
+        #[arg(long, conflicts_with = "once")]
+        status: bool,
     },
     /// Search titles, filenames, and release groups in the local catalog.
     Find { text: String },
@@ -114,7 +121,14 @@ enum Command {
     /// Remove a disk from the merged view and unmount it by request.
     Shelve { drive: String },
     /// Record file opens and run enabled playback tasks in the foreground.
-    Watch,
+    Watch {
+        /// Play a file through the configured binge cache when present.
+        #[arg(long, value_name = "PATH")]
+        play: Option<PathBuf>,
+        /// Player executable for --play (defaults to mpv).
+        #[arg(long, requires = "play", value_name = "PROGRAM")]
+        player: Option<OsString>,
+    },
     /// Sample and report SMART trends without waking standby disks.
     Health,
     /// Write a fan2go sensor and fan curve stub.
@@ -122,9 +136,10 @@ enum Command {
         #[arg(long, default_value = "contrib/fan2go/fan2go.yaml")]
         output: PathBuf,
     },
-    /// Print the hottest awake drive temperature in millidegrees Celsius.
+    /// Print live or cached drive temperatures.
     Temp {
-        #[arg(long, required = true)]
+        /// Print the hottest awake reading as a numeric sensor value.
+        #[arg(long)]
         hottest: bool,
     },
     /// Summarize recorded drive and viewing activity for a UTC year.
@@ -318,7 +333,13 @@ fn main() -> Result<ExitCode> {
                 return Ok(ExitCode::FAILURE);
             }
         }
-        Command::Scrub { once } => scrub::run(&config, once)?,
+        Command::Scrub { once, status } => {
+            if status {
+                scrub::status(&config, io::stdout().lock())?;
+            } else {
+                scrub::run(&config, once)?;
+            }
+        }
         Command::Find { text } => catalog::find(&config, &text, io::stdout().lock())?,
         Command::Shelf {
             command: ShelfCommand::List,
@@ -354,15 +375,17 @@ fn main() -> Result<ExitCode> {
             catalog.set_shelved(&drive.serial, true)?;
             println!("Shelved {} [{}].", drive.name, drive.serial);
         }
-        Command::Watch => playback::watch(&config)?,
-        Command::Health => health::show(&config, io::stdout().lock())?,
-        Command::Temp { .. } => {
-            if let Some(temperature) = fans::hottest(&config)? {
-                println!("{temperature}");
+        Command::Watch { play, player } => {
+            if let Some(path) = play {
+                let player = player.unwrap_or_else(|| OsString::from("mpv"));
+                playback::play(&config, &path, &player)?;
             } else {
-                eprintln!("No reading from an awake drivetemp sensor.");
-                return Ok(ExitCode::FAILURE);
+                playback::watch(&config)?;
             }
+        }
+        Command::Health => health::show(&config, io::stdout().lock())?,
+        Command::Temp { hottest } => {
+            fans::show(&config, hottest, io::stdout().lock(), io::stderr().lock())?;
         }
         Command::Wrapped { year, json } => {
             let summary = wrapped::summary(&config, year, unix_now()?)?;

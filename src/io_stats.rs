@@ -14,7 +14,7 @@ use std::time::Duration;
 const SECTOR_BYTES: u64 = 512;
 pub(crate) const HISTORY: usize = 90;
 const LOG_INTERVAL: Duration = Duration::from_secs(60);
-const DISKSTATS: &str = "/proc/diskstats";
+pub(crate) const DISKSTATS: &str = "/proc/diskstats";
 pub(crate) const HEAT_INTERVAL: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -37,9 +37,9 @@ impl Bytes {
     }
 }
 
-type Counters = HashMap<String, Bytes>;
+pub(crate) type Counters = HashMap<String, Bytes>;
 
-fn diskstats(path: &Path) -> Result<Counters> {
+pub(crate) fn diskstats(path: &Path) -> Result<Counters> {
     let content = fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
     Ok(content
         .lines()
@@ -84,7 +84,7 @@ impl Source {
 #[derive(Clone, Default)]
 pub(crate) struct Heat {
     pub source: Source,
-    pub history: HashMap<String, VecDeque<Bytes>>,
+    pub history: HashMap<String, VecDeque<Option<Bytes>>>,
 }
 
 pub(crate) struct HeatSampler {
@@ -96,7 +96,10 @@ pub(crate) struct HeatSampler {
 impl HeatSampler {
     pub fn new(enable_bpf: bool) -> Self {
         Self {
-            bpf: enable_bpf.then(bpf::Stream::start).and_then(Result::ok),
+            // SAFETY: geteuid takes no arguments and has no memory preconditions.
+            bpf: (enable_bpf && unsafe { libc::geteuid() } == 0)
+                .then(bpf::Stream::start)
+                .and_then(Result::ok),
             previous: Counters::new(),
             heat: Heat::default(),
         }
@@ -124,7 +127,7 @@ impl HeatSampler {
         if let Some(stream) = &mut self.bpf {
             match stream.drain() {
                 Ok(Some(frames)) => {
-                    self.heat.source = Source::Bpftrace;
+                    self.set_source(Source::Bpftrace);
                     for counters in frames {
                         self.push(pool, disks, &counters, Source::Bpftrace);
                     }
@@ -134,31 +137,39 @@ impl HeatSampler {
                 Err(_) => self.bpf = None,
             }
         }
-        self.heat.source = if fallback.is_some() {
+        self.set_source(if fallback.is_some() {
             Source::Diskstats
         } else {
             Source::Unavailable
-        };
+        });
         if let Some(counters) = fallback {
             self.push(pool, disks, &counters, Source::Diskstats);
         }
         self.heat.clone()
     }
 
+    fn set_source(&mut self, source: Source) {
+        if self.heat.source != source {
+            self.heat.source = source;
+            self.heat.history.clear();
+        }
+    }
+
     fn push(&mut self, pool: &Pool, disks: &[Block], counters: &Counters, source: Source) {
         for drive in &pool.drives {
-            let mut bytes = Bytes::default();
-            if let Ok(Some(disk)) = matching_disk(drive, disks) {
-                bytes = counters.get(&disk.number).copied().unwrap_or_default();
-                // Tracepoints can identify an individual partition. Diskstats totals already include it.
-                if source == Source::Bpftrace {
-                    for partition in disk.children.iter().filter(|device| device.kind == "part") {
-                        if let Some(amount) = counters.get(&partition.number) {
-                            bytes.add(*amount);
-                        }
+            let bytes = matching_disk(drive, disks).ok().flatten().and_then(|disk| {
+                if source != Source::Bpftrace {
+                    return counters.get(&disk.number).copied();
+                }
+                // A complete BPF interval with no entries for this device means no I/O.
+                let mut bytes = counters.get(&disk.number).copied().unwrap_or_default();
+                for partition in disk.children.iter().filter(|device| device.kind == "part") {
+                    if let Some(amount) = counters.get(&partition.number) {
+                        bytes.add(*amount);
                     }
                 }
-            }
+                Some(bytes)
+            });
             let history = self.heat.history.entry(drive.serial.clone()).or_default();
             if history.len() == HISTORY {
                 history.pop_front();
@@ -224,7 +235,7 @@ fn collect_loop(pool: &Pool, stop: Receiver<()>) -> Result<()> {
         let at = unix_now()?;
         let mut readings = HashMap::new();
         let mut intervals = Vec::new();
-        match linux.disks() {
+        match linux.passive_disks() {
             Ok(disks) => {
                 let counters = diskstats(Path::new(DISKSTATS)).ok();
                 for drive in &pool.drives {

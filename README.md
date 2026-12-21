@@ -1,6 +1,6 @@
 # hddctl
 
-hddctl manages a pool of anime HDDs on Linux. It mounts ext4 data disks, combines them with mergerfs, and keeps one show on one disk. It sets standby timers and wakes a disk only for the show you open.
+hddctl manages a pool of anime HDDs on Linux. It mounts ext4 data disks, combines them with mergerfs, keeps one show on one disk, and sets standby timers. The `habit_spin_up` and `habit_lead_minutes` keys schedule wakes ahead of recurring local viewing hours, learned separately for weekdays and weekends.
 
 ![hddctl dashboard](docs/screenshots/tui.png)
 
@@ -41,6 +41,11 @@ Copy `pool.example.toml` to `pool.toml` and list each disk by serial. Relative p
 Linux tools used at runtime: `mergerfs`, `hdparm`, `lsblk`, `mount`, `umount`, `mkfs.ext4`, `wipefs`, `smartctl`, and `fusermount3` for FUSE views.
 
 For the built-in FUSE pool, set `[fuse]` keys `enabled`, `allocation = "most-free"`, `read_only`, and `hide_branches`. Then mount it with `hddctl --config pool.toml mount`.
+
+- `binge_cache`, `binge_cache_path`, and `binge_cache_max_bytes` configure the next-two-episode cache. Use `watch --play PATH` to play from it.
+- `scrub.idle_grace_seconds` sets how long pool reads must be quiet before scrub resumes. `scrub --status` shows the current state.
+- The dashboard uses `contrib/bpftrace/disk-io.bt` with root and bpftrace, and labels the active source when it falls back to `/proc/diskstats`.
+- `temp`, `health`, and the dashboard show cached readings for sleeping drives without opening their hardware sensors.
 
 ## Docker
 

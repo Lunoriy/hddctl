@@ -8,13 +8,9 @@ tracepoint:block:block_rq_complete
     $bytes = (uint64)args->nr_sector * 512;
 
     // A preflush can prefix the operation letter with F.
-    $op = args->rwbs[0];
-    if ($op == 70) {
-        $op = args->rwbs[1];
-    }
-    if ($op == 82) {
+    if (strncmp(args->rwbs, "R", 1) == 0 || strncmp(args->rwbs, "FR", 2) == 0) {
         @read[$major, $minor] = sum($bytes);
-    } else if ($op == 87) {
+    } else if (strncmp(args->rwbs, "W", 1) == 0 || strncmp(args->rwbs, "FW", 2) == 0) {
         @write[$major, $minor] = sum($bytes);
     }
 }
@@ -23,8 +19,8 @@ interval:s:2
 {
     print(@read);
     print(@write);
-    clear(@read);
-    clear(@write);
+    // The reader subtracts successive snapshots. Clearing here can lose I/O
+    // because the asynchronous print and clear actions race with the probe.
     printf("hddctl tick\n");
 }
 

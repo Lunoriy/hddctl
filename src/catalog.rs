@@ -211,27 +211,20 @@ impl Catalog {
             .map(|drive| drive.serial.as_str())
             .collect();
         let mut query = self.0.prepare(
-            "SELECT episode, serial, path FROM files
+            "SELECT episode, serial, path, size, mtime, mtime_nsec FROM files
              WHERE show_key = ?1 AND season = ?2 ORDER BY serial, path",
         )?;
         let rows = query.query_map(params![names::show_key(show), season], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, Vec<u8>>(2)?,
-            ))
+            Ok((row.get::<_, String>(0)?, EpisodeFile::from_row(row, 1)?))
         })?;
         let mut episodes: BTreeMap<Episode, Vec<EpisodeFile>> = BTreeMap::new();
         for row in rows {
-            let (episode, serial, bytes) = row?;
-            if configured.contains(serial.as_str())
+            let (episode, file) = row?;
+            if configured.contains(file.serial.as_str())
                 && let Some(episode) = Episode::parse(&episode)
                 && episode > *after
             {
-                episodes.entry(episode).or_default().push(EpisodeFile {
-                    serial,
-                    path: path_from(bytes),
-                });
+                episodes.entry(episode).or_default().push(file);
             }
         }
         Ok(episodes.into_values().take(2).collect())
@@ -321,17 +314,18 @@ impl Catalog {
         Ok(self.0.last_insert_rowid())
     }
 
-    pub(crate) fn weekday_samples(&self, time: LocalTime, since: i64) -> Result<Vec<Sample>> {
+    pub(crate) fn habit_samples(&self, time: LocalTime, since: i64) -> Result<Vec<Sample>> {
         let mut query = self.0.prepare(
             "SELECT minute, serial FROM (
                  SELECT minute, serial, ROW_NUMBER() OVER (
-                     PARTITION BY local_day ORDER BY started_at, id
+                     PARTITION BY local_day, minute / 60 ORDER BY started_at, id
                  ) AS position
-                 FROM playbacks WHERE weekday = ?1 AND local_day < ?2 AND started_at >= ?3
-             ) WHERE position = 1",
+                 FROM playbacks
+                 WHERE (weekday IN (0, 6)) = ?1 AND local_day < ?2 AND started_at >= ?3
+             ) WHERE position = 1 ORDER BY minute, serial",
         )?;
         Ok(query
-            .query_map(params![time.weekday, time.day, since], |row| {
+            .query_map(params![time.weekend(), time.day, since], |row| {
                 Ok(Sample {
                     minute: row.get(0)?,
                     serial: row.get(1)?,
@@ -340,12 +334,39 @@ impl Catalog {
             .collect::<rusqlite::Result<_>>()?)
     }
 
-    pub(crate) fn claim_wake(&self, serial: &str, time: LocalTime) -> Result<bool> {
+    pub(crate) fn claim_wake(&self, serial: &str, day: i32, hour: u16) -> Result<bool> {
         Ok(self.0.execute(
-            "INSERT OR IGNORE INTO habit_wakes (local_day, serial)
-             SELECT ?1, ?2 WHERE NOT EXISTS (SELECT 1 FROM playbacks WHERE local_day = ?1)",
-            params![time.day, serial],
+            "INSERT OR IGNORE INTO scheduled_wakes SELECT ?1, ?2, ?3
+             WHERE NOT EXISTS (
+                 SELECT 1 FROM scheduled_wakes WHERE local_day=?1 AND hour=-1 AND serial=?3
+             )",
+            params![day, hour, serial],
         )? == 1)
+    }
+
+    pub(crate) fn release_wake(&self, serial: &str, day: i32, hour: u16) -> Result<()> {
+        self.0.execute(
+            "DELETE FROM scheduled_wakes WHERE local_day=?1 AND hour=?2 AND serial=?3",
+            params![day, hour, serial],
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn prune_wakes(&self, before: i32) -> Result<()> {
+        self.0
+            .execute("DELETE FROM scheduled_wakes WHERE local_day < ?1", [before])?;
+        Ok(())
+    }
+
+    pub(crate) fn episode_files_at(&self, relative: &Path) -> Result<Vec<EpisodeFile>> {
+        let mut query = self.0.prepare(
+            "SELECT serial,path,size,mtime,mtime_nsec FROM files WHERE path=?1 AND show_key IS NOT NULL",
+        )?;
+        Ok(query
+            .query_map([relative.as_os_str().as_bytes()], |row| {
+                EpisodeFile::from_row(row, 0)
+            })?
+            .collect::<rusqlite::Result<_>>()?)
     }
 
     pub fn scan(
@@ -432,7 +453,7 @@ fn path_from(bytes: Vec<u8>) -> PathBuf {
 }
 
 fn migrate(db: &mut Connection) -> Result<()> {
-    const VERSION: u32 = 4;
+    const VERSION: u32 = 5;
     let version: u32 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
     ensure!(
         version <= VERSION,
@@ -508,6 +529,25 @@ fn migrate(db: &mut Connection) -> Result<()> {
                  observed_at INTEGER NOT NULL
              );",
         )?;
+    }
+    if version < 5 {
+        tx.execute_batch(
+            "CREATE TABLE scheduled_wakes (
+                 local_day INTEGER NOT NULL, hour INTEGER NOT NULL, serial TEXT NOT NULL,
+                 PRIMARY KEY (local_day, hour, serial)
+             );
+             INSERT INTO scheduled_wakes
+                SELECT local_day, -1, serial FROM habit_wakes;
+             CREATE INDEX habit_playback_time ON playbacks(started_at);
+             CREATE INDEX episode_file_path ON files(path) WHERE show_key IS NOT NULL;
+             CREATE TABLE temperatures (
+                serial TEXT PRIMARY KEY, millidegrees INTEGER NOT NULL
+             );
+             CREATE TABLE scrub_state (
+                singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+                updated_at INTEGER NOT NULL, status TEXT NOT NULL
+             );",
+        )?;
         tx.pragma_update(None, "user_version", VERSION)?;
     }
     tx.commit()?;
@@ -535,6 +575,21 @@ pub struct Snapshot {
 pub(crate) struct EpisodeFile {
     pub serial: String,
     pub path: PathBuf,
+    pub size: u64,
+    pub mtime: i64,
+    pub mtime_nsec: i64,
+}
+
+impl EpisodeFile {
+    fn from_row(row: &rusqlite::Row<'_>, offset: usize) -> rusqlite::Result<Self> {
+        Ok(Self {
+            serial: row.get(offset)?,
+            path: path_from(row.get(offset + 1)?),
+            size: row.get(offset + 2)?,
+            mtime: row.get(offset + 3)?,
+            mtime_nsec: row.get(offset + 4)?,
+        })
+    }
 }
 
 #[cfg(test)]

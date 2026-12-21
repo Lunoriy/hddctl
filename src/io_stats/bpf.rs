@@ -11,13 +11,25 @@ const SCRIPT: &str = include_str!("../../contrib/bpftrace/disk-io.bt");
 #[derive(Default)]
 pub(super) struct Parser {
     counters: Counters,
+    previous: Counters,
 }
 
 impl Parser {
     pub fn line(&mut self, text: &str) -> Option<Counters> {
         let text = text.trim();
         if text == "hddctl tick" {
-            return Some(std::mem::take(&mut self.counters));
+            let current = std::mem::take(&mut self.counters);
+            let delta = current
+                .iter()
+                .filter_map(|(device, total)| {
+                    Some((
+                        device.clone(),
+                        total.delta(self.previous.get(device).copied().unwrap_or_default())?,
+                    ))
+                })
+                .collect();
+            self.previous = current;
+            return Some(delta);
         }
         let (map, line) = text.split_once('[')?;
         let (device, value) = line.split_once("]:")?;
@@ -58,19 +70,19 @@ impl Stream {
 
     pub(super) fn launch(program: &OsStr) -> Result<Self> {
         let mut child = Command::new(program)
-            .args(["-q", "-e", SCRIPT])
+            .args(["-q", "-B", "none", "-e", SCRIPT])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
             .context("start bpftrace")?;
         let output = child.stdout.take().context("open bpftrace stdout")?;
-        let (sender, receiver) = mpsc::sync_channel(16);
+        let (sender, receiver) = mpsc::channel();
         std::thread::spawn(move || {
             let mut parser = Parser::default();
             for line in BufReader::new(output).lines().map_while(Result::ok) {
                 if let Some(frame) = parser.line(&line)
-                    && let Err(mpsc::TrySendError::Disconnected(_)) = sender.try_send(frame)
+                    && sender.send(frame).is_err()
                 {
                     break;
                 }
