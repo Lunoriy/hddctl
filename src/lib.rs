@@ -13,6 +13,7 @@ pub mod pool;
 pub mod report;
 pub mod scrub;
 pub mod tui;
+pub mod union;
 pub mod verify;
 pub mod views;
 pub mod wrapped;

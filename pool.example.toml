@@ -13,6 +13,12 @@ intake_mount_root = "/mnt/hddctl"
 rate_mbps = 25
 cycle_days = 28
 
+[fuse]
+enabled = false
+allocation = "most-free"
+read_only = false
+hide_branches = true
+
 [[drives]]
 name = "d1"
 serial = "REPLACE-WITH-DISK-SERIAL"

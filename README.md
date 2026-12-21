@@ -12,7 +12,7 @@ The dashboard shows each disk's spin state, temperature, free space, and read an
 cargo build --release
 ```
 
-The binary is `target/release/hddctl`. Add `--features fuse` to enable `views --mount`.
+The binary is `target/release/hddctl`. Add `--features fuse` to enable `mount` and `views --mount`.
 
 ## Commands
 
@@ -37,6 +37,8 @@ Also available: `scan`, `verify`, `dupes`, `gaps`, `set-count`, `crc check`, `sh
 Copy `pool.example.toml` to `pool.toml` and list each disk by serial. Relative paths resolve beside the config file. The default path is `./pool.toml`; pass `--config FILE` to use another path, such as `/etc/hddctl/pool.toml`. See `contrib/udev/` for the intake rule and service.
 
 Linux tools used at runtime: `mergerfs`, `hdparm`, `lsblk`, `mount`, `umount`, `mkfs.ext4`, `wipefs`, `smartctl`, and `fusermount3` for FUSE views.
+
+For the built-in FUSE pool, set `[fuse]` keys `enabled`, `allocation = "most-free"`, `read_only`, and `hide_branches`. Then mount it with `hddctl --config pool.toml mount`.
 
 ## Docker
 
