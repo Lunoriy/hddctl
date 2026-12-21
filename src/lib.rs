@@ -1,6 +1,7 @@
 mod activity;
 pub mod catalog;
 pub mod devices;
+pub mod doctor;
 pub mod fans;
 pub mod health;
 pub mod intake;
@@ -12,6 +13,7 @@ pub mod playback;
 pub mod pool;
 pub mod report;
 pub mod scrub;
+pub mod systemd;
 pub mod tui;
 pub mod union;
 pub mod verify;

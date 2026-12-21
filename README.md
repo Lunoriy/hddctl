@@ -20,6 +20,8 @@ The binary is `target/release/hddctl`. Add `--features fuse` to enable `mount` a
 | --- | --- |
 | `plan` | Compare `pool.toml` with the live disks and merged view. |
 | `apply` | Mount disks, update mergerfs, and set standby timers. Needs root. `--dry-run` prints the plan; `--prepare SERIAL` confirms formatting a new disk. |
+| `mount` | Mount the built-in FUSE pool. `--install-systemd [--config PATH]` writes and enables the systemd unit; `--remove-systemd` disables and removes it. |
+| `doctor` | Print a read-only checklist of configured disks, mergerfs, the pool mount, and config errors. |
 | `watch` | Follow reads on the merged view and run playback tasks. |
 | `lose DRIVE` | Report what a disk failure would lose and write a dated re-download list. |
 | `intake event` / `intake confirm SERIAL` | Handle a new disk from udev and approve it. |

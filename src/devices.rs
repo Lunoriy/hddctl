@@ -107,6 +107,24 @@ impl Linux {
         parse_mounts(&bytes)
     }
 
+    #[cfg(test)]
+    pub(crate) fn at(sys: PathBuf, mountinfo: PathBuf, hdparm: PathBuf) -> Self {
+        Self {
+            sys,
+            mountinfo,
+            hdparm,
+        }
+    }
+
+    pub(crate) fn size_bytes(&self, disk: &Block) -> Option<u64> {
+        fs::read_to_string(self.sys.join("dev/block").join(&disk.number).join("size"))
+            .ok()?
+            .trim()
+            .parse::<u64>()
+            .ok()?
+            .checked_mul(512)
+    }
+
     pub fn has_holders(&self, device: &Block) -> Result<bool> {
         let holders = self
             .sys

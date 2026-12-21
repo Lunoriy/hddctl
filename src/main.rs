@@ -5,7 +5,7 @@ use hddctl::devices::Linux;
 use hddctl::playback::{self, unix_now};
 use hddctl::pool::{self, LinuxHost, Pool, mounted_drive};
 use hddctl::tui;
-use hddctl::{catalog, fans, health, intake, integrity, report, scrub, union, verify, views, wrapped};
+use hddctl::{catalog, doctor, fans, health, intake, integrity, report, scrub, systemd, union, verify, views, wrapped};
 use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -39,7 +39,16 @@ enum Command {
         prepare: Vec<String>,
     },
     /// Mount the merged pool with the built-in FUSE filesystem.
-    Mount,
+    Mount {
+        /// Install and enable the hddctl-pool systemd unit.
+        #[arg(long, conflicts_with = "remove_systemd")]
+        install_systemd: bool,
+        /// Disable and remove the hddctl-pool systemd unit.
+        #[arg(long, conflicts_with = "install_systemd")]
+        remove_systemd: bool,
+    },
+    /// Check the machine and print a read-only checklist of disks, mounts, and config.
+    Doctor,
     /// Update the catalog from a configured drive's mount.
     Scan { drive: String },
     /// Report what would be lost if a configured drive failed.
@@ -181,6 +190,22 @@ fn main() -> Result<ExitCode> {
         println!("Wrote {}", output.display());
         return Ok(ExitCode::SUCCESS);
     }
+    if let Command::Doctor = &cli.command {
+        let failed = doctor::run(&cli.config, &mut io::stdout().lock())?;
+        return Ok(if failed {
+            ExitCode::FAILURE
+        } else {
+            ExitCode::SUCCESS
+        });
+    }
+    if let Command::Mount {
+        remove_systemd: true,
+        ..
+    } = &cli.command
+    {
+        systemd::remove()?;
+        return Ok(ExitCode::SUCCESS);
+    }
     let config = Pool::load(&cli.config)?;
     match cli.command {
         Command::Plan | Command::Apply { dry_run: true, .. } => {
@@ -197,7 +222,16 @@ fn main() -> Result<ExitCode> {
             io::stdout().flush()?;
             plan.apply(&config, &mut host, &prepare)?;
         }
-        Command::Mount => union::mount(&config)?,
+        Command::Mount {
+            install_systemd,
+            remove_systemd: _,
+        } => {
+            if install_systemd {
+                systemd::install(&cli.config, &config)?;
+            } else {
+                union::mount(&config)?;
+            }
+        }
         Command::Scan { drive } => {
             let drive = config.drive(&drive)?;
             let linux = Linux::default();
@@ -340,6 +374,7 @@ fn main() -> Result<ExitCode> {
         }
         Command::Fans { .. } => unreachable!("handled without loading the pool"),
         Command::Views { mount } => views::refresh(&config, mount)?,
+        Command::Doctor => unreachable!("doctor is handled before loading the config"),
         Command::Tui => tui::run(config)?,
     }
     Ok(ExitCode::SUCCESS)
