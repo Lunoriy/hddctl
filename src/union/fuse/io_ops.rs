@@ -78,9 +78,42 @@ fn store_file(
         relative,
         metadata,
         None,
+        None,
         studio.as_deref(),
     )?;
     Ok(node)
+}
+
+fn refresh_header(
+    catalog: &mut crate::catalog::Catalog,
+    serial: &str,
+    relative: &Path,
+    branch_path: &Path,
+) {
+    let Ok(metadata) = fs::symlink_metadata(branch_path) else {
+        return;
+    };
+    let (signature, record) = crate::media::inspect_path(branch_path);
+    let header_json = record.to_json();
+    let studio = studio_at(branch_path);
+    let result = catalog.with_transaction(|tx| -> anyhow::Result<()> {
+        file_upsert(
+            tx,
+            serial,
+            relative,
+            &metadata,
+            signature,
+            Some(&header_json),
+            studio.as_deref(),
+        )?;
+        Ok(())
+    });
+    if let Err(error) = result {
+        eprintln!(
+            "hddctl pool: could not store header for {}: {error}",
+            relative.display()
+        );
+    }
 }
 
 impl PoolFs {
@@ -104,6 +137,7 @@ impl PoolFs {
                         serial,
                         relative: open_relative,
                         branch,
+                        written: false,
                     },
                 );
                 reply.opened(handle, DIRECT_IO);
@@ -191,7 +225,12 @@ impl PoolFs {
             Ok(())
         });
         match result {
-            Ok(()) => reply.written(written as u32),
+            Ok(()) => {
+                if let Some(open) = self.files.lock().unwrap().get_mut(&fh) {
+                    open.written = true;
+                }
+                reply.written(written as u32);
+            }
             Err(error) => reply.error(code_of(&error)),
         }
     }
@@ -206,6 +245,10 @@ impl PoolFs {
     ) {
         if let Some(open) = self.open_file(fh) {
             let _ = open.file.sync_data();
+            if open.written && !self.layout.read_only {
+                let branch_path = self.layout.branch_path(open.branch, &open.relative);
+                refresh_header(&mut self.catalog, &open.serial, &open.relative, &branch_path);
+            }
         }
         reply.ok();
     }
@@ -242,7 +285,14 @@ impl PoolFs {
         _: bool,
         reply: ReplyEmpty,
     ) {
-        self.files.lock().unwrap().remove(&fh);
+        let removed = self.files.lock().unwrap().remove(&fh);
+        if let Some(open) = removed
+            && open.written
+            && !self.layout.read_only
+        {
+            let branch_path = self.layout.branch_path(open.branch, &open.relative);
+            refresh_header(&mut self.catalog, &open.serial, &open.relative, &branch_path);
+        }
         reply.ok();
     }
 
@@ -300,6 +350,7 @@ impl PoolFs {
                         serial,
                         relative: open_relative.clone(),
                         branch,
+                        written: flags & libc::O_TRUNC != 0,
                     },
                 );
                 let node = CatalogNode::from_metadata(&open_relative, &metadata, None);
@@ -363,6 +414,7 @@ impl PoolFs {
                 serial,
                 relative: mapped,
                 branch,
+                written: true,
             },
         );
         let ino = self.inodes.id(&relative);
@@ -453,12 +505,23 @@ impl PoolFs {
             node_upsert(tx, &serial, &new_node)?;
             if new_node.kind == NodeKind::File {
                 let studio = studio_at(&path);
-                file_upsert(tx, &serial, &mapped, &metadata, None, studio.as_deref())?;
+                file_upsert(tx, &serial, &mapped, &metadata, None, None, studio.as_deref())?;
             }
             Ok(new_node)
         });
         match result {
-            Ok(node) => reply.attr(&TTL, &Self::node_attr(&node, ino)),
+            Ok(node) => {
+                if size.is_some() && !self.layout.read_only {
+                    if let Some(fh) = fh
+                        && let Some(open) = self.files.lock().unwrap().get_mut(&fh)
+                    {
+                        open.written = true;
+                    }
+                    let branch_path = self.layout.branch_path(branch, &mapped);
+                    refresh_header(&mut self.catalog, &serial, &mapped, &branch_path);
+                }
+                reply.attr(&TTL, &Self::node_attr(&node, ino));
+            }
             Err(error) => reply.error(code_of(&error)),
         }
     }
@@ -665,7 +728,7 @@ impl PoolFs {
             node_upsert(tx, &serial, &new_node)?;
             if new_node.kind == NodeKind::File {
                 let studio = studio_at(&to);
-                file_upsert(tx, &serial, &destination_for_tx, &metadata, None, studio.as_deref())?;
+                file_upsert(tx, &serial, &destination_for_tx, &metadata, None, None, studio.as_deref())?;
             }
             let source_metadata =
                 fs::symlink_metadata(&from).map_err(|error| fuse_err(io_error(&error)))?;
@@ -866,7 +929,7 @@ impl PoolFs {
                 node_upsert(tx, &serial, &new_node)?;
                 if new_node.kind == NodeKind::File {
                     let studio = studio_at(&branch_path);
-                    file_upsert(tx, &serial, &new_path, &metadata, None, studio.as_deref())?;
+                    file_upsert(tx, &serial, &new_path, &metadata, None, None, studio.as_deref())?;
                 }
             }
             Ok(())

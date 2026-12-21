@@ -1,6 +1,6 @@
 use serde::Serialize;
 use std::fs::File;
-use std::io::{self, Read};
+use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -22,9 +22,10 @@ impl Container {
         }
     }
 
-    pub(crate) fn read(file: File) -> io::Result<&'static str> {
+    pub(crate) fn read(file: &mut File) -> io::Result<&'static str> {
         let mut header = Vec::new();
-        file.take(4096).read_to_end(&mut header)?;
+        (&mut *file).take(4096).read_to_end(&mut header)?;
+        file.seek(SeekFrom::Start(0))?;
         Ok(if header.starts_with(b"\x1a\x45\xdf\xa3") {
             "ebml"
         } else if has_ftyp(&header) {

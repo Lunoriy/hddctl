@@ -35,6 +35,7 @@ pub(super) struct OpenFile {
     pub(super) serial: String,
     pub(super) relative: PathBuf,
     pub(super) branch: usize,
+    pub(super) written: bool,
 }
 
 type Files = Arc<Mutex<HashMap<u64, OpenFile>>>;
