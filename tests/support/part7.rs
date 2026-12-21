@@ -321,6 +321,10 @@ fn fuse_pool_read_only_mount_rejects_writes() -> Result<()> {
         .expect_err("read-only pool accepted a write");
     assert_eq!(error.raw_os_error(), Some(libc::EROFS), "unexpected write error: {error}");
     ensure!(!mount.join("new.txt").exists(), "read-only write reached the disk");
+    let error = symlink("readable.mkv", merged.join("new-link"))
+        .expect_err("read-only pool accepted a symlink");
+    assert_eq!(error.raw_os_error(), Some(libc::EROFS));
+    ensure!(!mount.join("new-link").exists(), "read-only symlink reached the disk");
     stop_pool_mount(&mut cleanup, &merged)?;
     guard.unmount()?;
     drop(device);
