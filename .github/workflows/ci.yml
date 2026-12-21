@@ -6,6 +6,9 @@ on:
     branches: [main]
   pull_request:
 
+env:
+  CARGO_TARGET_DIR: /tmp/hddctl-target
+
 jobs:
   check:
     runs-on: ubuntu-latest
@@ -34,7 +37,7 @@ jobs:
       - name: Install integration tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends e2fsprogs util-linux fuse3 hdparm
+          sudo apt-get install -y --no-install-recommends e2fsprogs util-linux fuse3 hdparm gzip
           sudo modprobe fuse || true
           sudo modprobe loop || true
           [ -e /dev/fuse ] || sudo mknod /dev/fuse c 10 229 || true
@@ -46,7 +49,7 @@ jobs:
         run: cargo test --locked --features fuse --test integration --no-run
       - name: Run integration suite as root
         run: |
-          binary=$(find target/debug/deps -maxdepth 1 -type f -executable -name 'integration-*' | head -n 1)
+          binary=$(find "$CARGO_TARGET_DIR/debug/deps" -maxdepth 1 -type f -executable -name 'integration-*' | head -n 1)
           test -n "$binary"
           set +e
           sudo env HDDCTL_REQUIRE_INTEGRATION=1 "$binary" --nocapture --test-threads=1 > integration.log 2>&1
