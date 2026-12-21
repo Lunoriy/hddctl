@@ -1,0 +1,35 @@
+# Changelog
+
+## 0.3.0 - 2026-12-21
+
+### Hardware selftest
+
+- Add `hddctl selftest` to exercise standby wake time, SMART, the built-in FUSE pool, views, I/O sampling, and sleep hold.
+- Print one status line per check. Unavailable checks print `skip` and do not fail the command.
+
+### Show placement and wake on open
+
+- Add `[fuse] allocation = "show"` to keep each new `category/show` directory on one disk. Files in that show use the same disk, and a full pinned disk returns `ENOSPC`.
+- Add `[fuse] wake_on_open` and `wake_timeout_seconds`. Opening a cached file wakes only its disk, directory listings stay passive, and a timeout returns `EIO` without blocking other opens.
+
+### Library audit
+
+- Add read-only `hddctl audit` with `--missing`, `--duplicates`, `--broken`, `--upgrades`, `--storage`, `--fixable`, and `--json`.
+- Read only the catalog and cached MKV/MP4 header signatures. Never open library files and never probe sleeping disks. Suspended disks are marked `skipped, disk asleep`.
+
+### Habits, binge cache, scrub, and eBPF
+
+- Add `habit_spin_up` and `habit_lead_minutes` to learn viewing times separately for weekdays and weekends, then wake the right disk before playback.
+- Add `binge_cache`, `binge_cache_path`, and `binge_cache_max_bytes`. `watch` prefetches coming episodes, `watch --play` uses the cache, and old complete files are evicted first.
+- Extend `scrub` with a per-disk cursor, `cycle_days`, `rate_mbps`, low I/O priority, a pause while pool reads are active, an idle grace period, and skipping sleeping disks. Add `scrub --once` and `scrub --status`.
+- Add the `contrib/bpftrace/disk-io.bt` eBPF script for per-disk read and write heat, with `/proc/diskstats` as fallback. Show the active heat source in the dashboard and keep cached temperature and SMART data for sleeping disks.
+- Add SMART trend history and ntfy alerts, confirmed disk intake with udev, `views --mount`, `lose`, `wrapped`, and the temperature/fan helpers.
+
+## 0.2.0 - 2026-12-21
+
+- Add the built-in FUSE pool, `mount`, and writable union views.
+- Add `doctor`, systemd unit install/remove, and read-only symlink view generation.
+
+## 0.1.0 - 2026-12-21
+
+- Initial pool planning, mounting, catalog, playback, and terminal dashboard release.
