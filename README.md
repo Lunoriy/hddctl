@@ -1,29 +1,146 @@
 # hddctl
 
-hddctl manages a pool of anime HDDs on Linux. It mounts ext4 data disks, combines them with mergerfs, sets standby timers, and mounts one disk by show name.
+hddctl manages a pool of anime hard drives on Linux. It mounts ext4 data disks, combines them with mergerfs, puts idle drives into standby, wakes only the disk that holds a show, and keeps a local catalog for searching the library, auditing missing episodes and duplicates, and tracking drive health. The same pool and catalog are available from the command line, a terminal dashboard, and a native desktop app.
 
-![hddctl dashboard](docs/screenshots/tui.png)
+## Build
 
 ```sh
 cargo build --release
 ```
 
+Add `--features fuse` to enable `hddctl mount` and `views --mount`.
+
+## Plan example
+
 ```sh
 hddctl --config /etc/hddctl/pool.toml plan
 ```
 
+## Terminal
+
+### Dashboard
+
+![TUI dashboard](docs/images/tui-dashboard.png)
+
+*TUI dashboard with four drives, awake and asleep states, temperatures, free space and recent I/O.*
+
+### Pool plan
+
+![Pool plan](docs/images/terminal-plan.png)
+
+*`hddctl plan` compares the configured pool with the live disks, mounts and merged view.*
+
+### Library and cold shelf
+
+![Library search and cold shelf](docs/images/terminal-library.png)
+
+*`hddctl shelf list` and `hddctl find` show the cold-shelf disk and search results for a show.*
+
+### Audit
+
+![Audit findings](docs/images/terminal-audit.png)
+
+*`hddctl audit` reports storage per show, missing episodes and duplicate releases.*
+
+### Episode gaps
+
+![Episode gaps](docs/images/terminal-gaps.png)
+
+*`hddctl gaps` lists missing episodes by show and season.*
+
+### Scrub and temperature
+
+![Scrub status and temperatures](docs/images/terminal-scrub.png)
+
+*`hddctl scrub --status` and `hddctl temp` show the last scrub result and drive temperatures.*
+
 ## Desktop app
 
-The native desktop app shares the pool, catalog and audit views with the CLI.
-Build it with `cargo build --release --locked --manifest-path apps/desktop/Cargo.toml` and run `hddctl-gui`.
-Configure the pool with the CLI first, or pass `--config`.
-See [desktop notes](apps/desktop/README.md) for install steps.
+### Dashboard
 
-- [Native Linux desktop](apps/desktop/README.md)
+![Desktop dashboard](docs/images/gui-dashboard.png)
+
+*Pool dashboard with disk counts, awake and asleep totals, and all four drives with I/O history and SMART trend.*
+
+### Disks
+
+![Desktop disk list](docs/images/gui-disks.png)
+
+*Disk list with awake or asleep state, temperature, free space, read and write activity, and SMART status.*
+
+### Library
+
+![Desktop library](docs/images/gui-library.png)
+
+*Library view with show titles, seasons, episode counts and expected count sources.*
+
+### Audit
+
+![Desktop audit](docs/images/gui-audit.png)
+
+*Audit findings for missing episodes, with the cold-shelf disk skipped.*
+
+### Duplicates
+
+![Desktop duplicates](docs/images/gui-duplicates.png)
+
+*Duplicate releases for one episode, with file paths, release groups and disks.*
+
+### Counts and AniList gaps
+
+![Desktop counts and gaps](docs/images/gui-anilist.png)
+
+*Expected episode counts, their sources and the gap report behind them.*
+
+### Wake and plan
+
+![Desktop wake and plan](docs/images/gui-wake-plan.png)
+
+*Wake and plan page with a read-only preview of the full pool plan.*
+
+### Settings
+
+![Desktop settings](docs/images/gui-settings.png)
+
+*Settings with common toggles and the raw TOML configuration.*
+
+## Install
+
+### Docker
+
+```sh
+docker build -t hddctl .
+docker run --rm -it --privileged --pid=host \
+  -v /dev:/dev -v /sys:/sys -v /mnt:/mnt \
+  -v /etc/hddctl:/etc/hddctl:ro \
+  hddctl --config /etc/hddctl/pool.toml plan
+```
+
+### npm
+
+```sh
+npx hddctl --config /etc/hddctl/pool.toml plan
+```
+
+### Release binaries and desktop app
+
+```sh
+curl -LO https://github.com/Lunoriy/hddctl/releases/download/v0.8.0/hddctl-x86_64-unknown-linux-gnu
+sudo install -Dm755 hddctl-x86_64-unknown-linux-gnu /usr/local/bin/hddctl
+curl -LO https://github.com/Lunoriy/hddctl/releases/download/v0.8.0/hddctl-desktop-0.8.0-x86_64.tar.gz
+tar -xzf hddctl-desktop-0.8.0-x86_64.tar.gz
+sudo install -Dm755 hddctl-desktop-0.8.0-x86_64/hddctl-gui /usr/local/bin/hddctl-gui
+sudo install -Dm644 hddctl-desktop-0.8.0-x86_64/io.github.Lunoriy.hddctl.desktop /usr/local/share/applications/io.github.Lunoriy.hddctl.desktop
+sudo install -Dm644 hddctl-desktop-0.8.0-x86_64/io.github.Lunoriy.hddctl.png /usr/local/share/icons/hicolor/128x128/apps/io.github.Lunoriy.hddctl.png
+```
+
+## Documentation
+
 - [Commands](docs/commands.md)
 - [Configuration](docs/config.md)
 - [Install](docs/install.md)
 - [Health and views](docs/health.md)
+- [Desktop app](apps/desktop/README.md)
 - [Owner's notes](docs/owners-notes.md)
 
 GPL-2.0 — see [LICENSE](LICENSE).
