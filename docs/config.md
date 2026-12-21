@@ -27,9 +27,12 @@ Copy `pool.example.toml` to `pool.toml` and list each disk by serial. Relative p
 
 ## FUSE settings
 
-For the built-in FUSE pool, set `[fuse]` keys `enabled`, `allocation = "most-free"`, `read_only`, and `hide_branches`. Then mount it with `hddctl --config pool.toml mount`.
+For the built-in FUSE pool, set `[fuse]` keys `enabled`, `allocation`, `read_only`, `hide_branches`, `wake_on_open`, and `wake_timeout_seconds`. Then mount it with `hddctl --config pool.toml mount`.
 
 The defaults are `enabled = false`, `allocation = "most-free"`, `read_only = false`, and `hide_branches = true`.
+
+- `allocation = "show"` places each new `category/show` directory on the disk with the most available space. New files and subdirectories under that show use its disk. Loose files still use most-free placement. The mount logs each new pin and returns `ENOSPC` if the pinned disk is full.
+- `wake_on_open` defaults to `false`. When enabled, opening a file visible in the FUSE metadata cache wakes its disk as needed. Directory listings remain passive. `wake_timeout_seconds` must be positive and defaults to `30`. An open returns `EIO` if the disk fails to become ready in time.
 
 ## Drives
 

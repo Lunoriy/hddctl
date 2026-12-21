@@ -125,6 +125,148 @@ fn stop_pool_mount(cleanup: &mut FuseCleanup<'_>, merged: &Path) -> Result<()> {
 }
 
 #[test]
+fn fuse_pool_keeps_each_show_on_one_ext4_disk_when_free_space_changes() -> Result<()> {
+    let fuse_tool = fusermount();
+    if !loop_ready(&[
+        "losetup",
+        "truncate",
+        "mkfs.ext4",
+        "blkid",
+        "lsblk",
+        "mount",
+        "umount",
+        "fallocate",
+        "dd",
+    ]) || !Path::new("/dev/fuse").exists()
+        || fuse_tool.is_none()
+    {
+        skip("requires root, loop and ext4 tools, /dev/fuse, and fusermount3 or fusermount");
+        return Ok(());
+    }
+    let fuse_tool = fuse_tool.unwrap();
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let (dev1, uuid1) = create_ext4_loop_sized(&root.join("disk1"), "SHOW_ONE", "96M")?;
+    let (dev2, uuid2) = create_ext4_loop_sized(&root.join("disk2"), "SHOW_TWO", "64M")?;
+    let d1 = root.join("d1");
+    let d2 = root.join("d2");
+    let _mount1 = MountGuard::mount(d1.clone(), &dev1.path)?;
+    let _mount2 = MountGuard::mount(d2.clone(), &dev2.path)?;
+    let config = root.join("pool.toml");
+    let merged = root.join("pool");
+    let log = root.join("mount.log");
+    fs::write(
+        &config,
+        fuse_pool_toml(
+            root,
+            &[("d1", "SHOW-1", &d1, &uuid1), ("d2", "SHOW-2", &d2, &uuid2)],
+            false,
+            true,
+        )
+        .replace("allocation = \"most-free\"", "allocation = \"show\""),
+    )?;
+    let start_mount = || -> Result<FuseCleanup<'_>> {
+        let child = hddctl_command(root)
+            .args(["--config", config.to_str().unwrap(), "mount"])
+            .stderr(
+                fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&log)?,
+            )
+            .spawn()?;
+        Ok(FuseCleanup {
+            tool: &fuse_tool,
+            views: &merged,
+            child: Some(child),
+            mounted: true,
+        })
+    };
+    if !cfg!(feature = "fuse") {
+        skip("hddctl was built without the fuse feature");
+        return Ok(());
+    }
+    let mut cleanup = start_mount()?;
+    assert!(wait_pool_mounted(&mut cleanup, &merged)?);
+    fs::create_dir(merged.join("anime"))?;
+    fs::create_dir(merged.join("anime/Frieren"))?;
+    fs::write(merged.join("anime/Frieren/01.mkv"), b"first")?;
+    assert_eq!(fs::read(d1.join("anime/Frieren/01.mkv"))?, b"first");
+
+    command_ok(
+        Command::new("fallocate")
+            .args(["-l", "48M"])
+            .arg(d1.join("space-used")),
+    )?;
+    fs::create_dir(merged.join("anime/Dungeon Meshi"))?;
+    fs::write(merged.join("anime/Dungeon Meshi/01.mkv"), b"other show")?;
+    assert_eq!(
+        fs::read(d2.join("anime/Dungeon Meshi/01.mkv"))?,
+        b"other show"
+    );
+    assert!(!d1.join("anime/Dungeon Meshi").exists());
+    fs::write(merged.join("anime/loose.mkv"), b"loose file")?;
+    assert_eq!(fs::read(d2.join("anime/loose.mkv"))?, b"loose file");
+
+    stop_pool_mount(&mut cleanup, &merged)?;
+    let mut cleanup = start_mount()?;
+    assert!(wait_pool_mounted(&mut cleanup, &merged)?);
+    fs::create_dir(merged.join("anime/Frieren/Season 2"))?;
+    fs::write(merged.join("anime/Frieren/Season 2/02.mkv"), b"new episode")?;
+    fs::write(merged.join("anime/Frieren/Season 2/02.srt"), b"subtitles")?;
+    fs::write(merged.join("anime/Frieren/01.mkv"), b"updated")?;
+    assert_eq!(
+        fs::read(d1.join("anime/Frieren/Season 2/02.mkv"))?,
+        b"new episode"
+    );
+    assert_eq!(
+        fs::read(d1.join("anime/Frieren/Season 2/02.srt"))?,
+        b"subtitles"
+    );
+    assert_eq!(fs::read(d1.join("anime/Frieren/01.mkv"))?, b"updated");
+    assert!(!d2.join("anime/Frieren").exists());
+    let error = fs::rename(
+        merged.join("anime/loose.mkv"),
+        merged.join("anime/Frieren/moved.mkv"),
+    )
+    .expect_err("a cross-disk rename split the show");
+    assert_eq!(error.raw_os_error(), Some(libc::EXDEV));
+    let error = fs::rename(merged.join("anime/Dungeon Meshi"), merged.join("anime/Frieren"))
+        .expect_err("a cross-disk rename replaced the show pin");
+    assert_eq!(error.raw_os_error(), Some(libc::EXDEV));
+
+    let filled = Command::new("dd")
+        .args(["if=/dev/zero", "bs=1M", "count=96", "conv=fsync"])
+        .arg(format!("of={}", d1.join("fill-pinned-disk").display()))
+        .output()?;
+    ensure!(
+        !filled.status.success()
+            && String::from_utf8_lossy(&filled.stderr).contains("No space left"),
+        "disk did not fill: {}",
+        output_text(&filled)
+    );
+    let error = File::create(merged.join("anime/Frieren/full.mkv"))
+        .expect_err("full show disk accepted a create");
+    assert_eq!(error.raw_os_error(), Some(libc::ENOSPC));
+    let error = fs::create_dir(merged.join("anime/Frieren/Season 3"))
+        .expect_err("full show disk accepted mkdir");
+    assert_eq!(error.raw_os_error(), Some(libc::ENOSPC));
+    assert!(!d2.join("anime/Frieren").exists());
+    stop_pool_mount(&mut cleanup, &merged)?;
+    let log = fs::read_to_string(log)?;
+    assert!(log.contains("show anime/Frieren pinned to d1"), "{log}");
+    assert!(
+        log.contains("show anime/Dungeon Meshi pinned to d2"),
+        "{log}"
+    );
+    assert!(
+        log.contains("cannot create anime/Frieren/full.mkv on d1: no space left (ENOSPC)"),
+        "{log}"
+    );
+    Ok(())
+}
+
+#[test]
 fn fuse_pool_serves_union_writes_most_free_updates_in_place_and_streams_large_files() -> Result<()> {
     let fuse_tool = fusermount();
     if !loop_ready(&[

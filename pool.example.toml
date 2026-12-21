@@ -20,9 +20,12 @@ idle_grace_seconds = 15
 
 [fuse]
 enabled = false
-allocation = "most-free"
+# Pin each category/show folder to one disk. Loose files use the most free disk.
+allocation = "show"
 read_only = false
 hide_branches = true
+wake_on_open = true
+wake_timeout_seconds = 30
 
 [[drives]]
 name = "d1"

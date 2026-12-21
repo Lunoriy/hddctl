@@ -1,12 +1,13 @@
 use super::Layout;
 use crate::devices::Linux;
-use crate::pool::{Drive, Pool};
+use crate::pool::{Drive, LinuxHost, Pool};
 use anyhow::{Context, Result, ensure};
 use fuser::{FileAttr, FileType, MountOption, Session};
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsString;
 use std::fs::{self, File, Metadata};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 mod io;
@@ -14,6 +15,10 @@ mod io_ops;
 mod lookup;
 mod ops;
 mod support;
+mod wake;
+
+#[cfg(test)]
+mod tests;
 
 pub(super) const ROOT: u64 = 1;
 pub(super) const TTL: Duration = Duration::ZERO;
@@ -21,11 +26,10 @@ pub(super) const TTL: Duration = Duration::ZERO;
 pub(super) struct BranchState {
     pub(super) cache: HashMap<PathBuf, BTreeMap<OsString, Metadata>>,
     pub(super) was_mounted: bool,
+    wake: Option<Arc<wake::Attempt>>,
 }
 
-pub(super) struct FileHandle {
-    pub(super) file: File,
-}
+type Files = Arc<Mutex<HashMap<u64, Arc<File>>>>;
 
 #[derive(Clone)]
 pub(super) struct ListEntry {
@@ -43,12 +47,15 @@ pub(super) struct PoolFs {
     pub(super) layout: Layout,
     pub(super) drives: Vec<Drive>,
     pub(super) inodes: Inodes,
-    pub(super) files: HashMap<u64, FileHandle>,
+    files: Files,
     pub(super) dirs: HashMap<u64, DirHandle>,
     pub(super) next_handle: u64,
     pub(super) branches: Vec<BranchState>,
     pub(super) uid: u32,
     pub(super) gid: u32,
+    linux: Linux,
+    wake_timeout: Option<Duration>,
+    spin_up: wake::SpinUp,
 }
 
 pub(super) struct Inodes {
@@ -79,31 +86,38 @@ impl Inodes {
 }
 
 impl PoolFs {
-    pub(super) fn open(layout: Layout, drives: Vec<Drive>) -> Result<Self> {
-        let mounts = Linux::default().mounts().unwrap_or_default();
+    fn new(layout: Layout, pool: &Pool, linux: Linux, spin_up: wake::SpinUp) -> Self {
+        let mounts = linux.mounts().unwrap_or_default();
         let branches = layout
             .branches
             .iter()
             .map(|branch| BranchState {
                 cache: HashMap::new(),
                 was_mounted: mounts.iter().any(|mount| mount.target == branch.root),
+                wake: None,
             })
             .collect();
         // SAFETY: geteuid and getegid take no arguments and have no memory preconditions.
         let uid = unsafe { libc::geteuid() };
         // SAFETY: getegid takes no arguments and has no memory preconditions.
         let gid = unsafe { libc::getegid() };
-        Ok(Self {
+        Self {
             layout,
-            drives,
+            drives: pool.drives.clone(),
             inodes: Inodes::new(),
-            files: HashMap::new(),
+            files: Files::default(),
             dirs: HashMap::new(),
             next_handle: 1,
             branches,
             uid,
             gid,
-        })
+            linux,
+            wake_timeout: pool
+                .fuse
+                .wake_on_open
+                .then(|| Duration::from_secs(u64::from(pool.fuse.wake_timeout_seconds))),
+            spin_up,
+        }
     }
 
     pub(super) fn root_attr(&self) -> FileAttr {
@@ -135,7 +149,12 @@ fn prepare_mountpoint(path: &Path) -> Result<()> {
 
 pub(super) fn mount(pool: &Pool) -> Result<()> {
     let layout = Layout::from_pool(pool)?;
-    let filesystem = PoolFs::open(layout.clone(), pool.drives.clone())?;
+    let filesystem = PoolFs::new(
+        layout.clone(),
+        pool,
+        Linux::default(),
+        Arc::new(|disk| LinuxHost::default().spin_up(disk)),
+    );
     prepare_mountpoint(&pool.merged)?;
     let mut options = vec![
         MountOption::NoDev,

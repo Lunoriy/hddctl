@@ -23,6 +23,7 @@ pub enum Allocation {
     #[default]
     #[serde(alias = "mfs")]
     MostFree,
+    Show,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
@@ -36,6 +37,10 @@ pub struct FuseSettings {
     pub read_only: bool,
     #[serde(default = "default_true")]
     pub hide_branches: bool,
+    #[serde(default)]
+    pub wake_on_open: bool,
+    #[serde(default = "default_wake_timeout_seconds")]
+    pub wake_timeout_seconds: u32,
 }
 
 impl Default for FuseSettings {
@@ -45,8 +50,14 @@ impl Default for FuseSettings {
             allocation: Allocation::MostFree,
             read_only: false,
             hide_branches: true,
+            wake_on_open: false,
+            wake_timeout_seconds: default_wake_timeout_seconds(),
         }
     }
+}
+
+fn default_wake_timeout_seconds() -> u32 {
+    30
 }
 
 #[derive(Debug, Deserialize)]
@@ -164,6 +175,10 @@ impl Pool {
 
     pub(crate) fn validate(&self) -> Result<()> {
         self.scrub.validate()?;
+        ensure!(
+            self.fuse.wake_timeout_seconds > 0,
+            "[fuse] wake_timeout_seconds must be positive"
+        );
         ensure!(
             (1..=60).contains(&self.habit_lead_minutes),
             "habit_lead_minutes must be between 1 and 60"
