@@ -167,9 +167,6 @@ pub fn branch_label(name: &str) -> OsString {
     OsString::from(name)
 }
 
-#[cfg(feature = "fuse")]
-pub(crate) use fuse::mount_background;
-
 #[cfg(test)]
 mod tests {
     use super::*;

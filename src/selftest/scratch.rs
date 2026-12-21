@@ -1,12 +1,16 @@
 use super::{Report, args, missing_tools, ok, transfer, warn};
 use crate::devices::{Linux, checked};
 use crate::pool::{Drive, Pool};
-use crate::{union, views};
+use crate::views;
 use anyhow::{Context, Result, anyhow, ensure};
-use fuser::BackgroundSession;
+use serde::Serialize;
+use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
 const MIB: u64 = 1024 * 1024;
@@ -27,6 +31,7 @@ pub(super) fn run(
         "gzip",
         "resize2fs",
         "tune2fs",
+        "timeout",
     ])
     .or_else(|| {
         (!Path::new("/dev/fuse").exists() || !Path::new("/dev/loop-control").exists())
@@ -78,7 +83,7 @@ pub(super) fn run(
 }
 
 struct Scratch {
-    fuse: BackgroundSession,
+    fuse: PoolMount,
     pool: Pool,
     branches: Vec<LoopMount>,
     root: TempDir,
@@ -127,7 +132,7 @@ impl Scratch {
             branches.push(branch);
         }
         pool.validate()?;
-        let fuse = union::mount_background(&pool)?;
+        let fuse = PoolMount::open(&base, &pool)?;
         let scratch = Self {
             fuse,
             pool,
@@ -145,24 +150,16 @@ impl Scratch {
 
     fn close(self) -> Result<()> {
         let Self {
-            fuse,
-            pool,
+            mut fuse,
+            pool: _,
             mut branches,
             root,
         } = self;
-        let unmount =
-            checked("umount", args([], &pool.merged)).context("unmount the test FUSE pool");
         let mut errors = Vec::new();
-        if let Err(error) = unmount {
+        if let Err(error) = fuse.unmount() {
             errors.push(format!("{error:#}"));
-            drop(fuse);
-        } else {
-            match fuse.guard.join() {
-                Ok(Ok(())) => {}
-                Ok(Err(error)) => errors.push(format!("FUSE session: {error}")),
-                Err(_) => errors.push("FUSE session thread panicked".into()),
-            }
         }
+        drop(fuse);
         for branch in branches.iter_mut().rev() {
             if let Err(error) = branch.unmount() {
                 errors.push(format!("{error:#}"));
@@ -174,6 +171,101 @@ impl Scratch {
         }
         ensure!(errors.is_empty(), "{}", errors.join("; "));
         Ok(())
+    }
+}
+
+#[derive(Serialize)]
+struct ScratchConfig<'a> {
+    merged: &'a Path,
+    fuse: BTreeMap<&'static str, bool>,
+    drives: &'a [Drive],
+}
+
+struct PoolMount {
+    child: Child,
+    target: PathBuf,
+    unmounted: bool,
+}
+
+impl PoolMount {
+    fn open(root: &Path, pool: &Pool) -> Result<Self> {
+        let config = root.join("pool.toml");
+        fs::write(
+            &config,
+            toml::to_string(&ScratchConfig {
+                merged: &pool.merged,
+                fuse: BTreeMap::from([("enabled", true)]),
+                drives: &pool.drives,
+            })?,
+        )?;
+        let log = root.join("fuse.log");
+        // Keep the FUSE request handler in its own process, as with a normal pool mount.
+        let child = Command::new(std::env::current_exe()?)
+            .arg("--config")
+            .arg(config)
+            .arg("mount")
+            .stdout(Stdio::null())
+            .stderr(File::create_new(&log)?)
+            .spawn()
+            .context("start the built-in test pool")?;
+        let mut mount = Self {
+            child,
+            target: pool.merged.clone(),
+            unmounted: false,
+        };
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let linux = Linux::default();
+        loop {
+            if crate::pool::merge_mount(&mount.target, &linux.mounts()?)?.is_some() {
+                return Ok(mount);
+            }
+            if let Some(status) = mount.child.try_wait()? {
+                let detail = fs::read_to_string(&log).unwrap_or_default();
+                anyhow::bail!(
+                    "the built-in test pool exited with {status}: {}",
+                    detail.trim()
+                );
+            }
+            ensure!(
+                Instant::now() < deadline,
+                "timed out waiting for the built-in test pool"
+            );
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    fn unmount(&mut self) -> Result<()> {
+        checked("timeout", args(["10s", "umount"], &self.target))
+            .context("unmount the test FUSE pool")?;
+        self.unmounted = true;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some(status) = self.child.try_wait()? {
+                ensure!(status.success(), "test FUSE process exited with {status}");
+                return Ok(());
+            }
+            ensure!(
+                Instant::now() < deadline,
+                "test FUSE process did not exit after unmount"
+            );
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
+impl Drop for PoolMount {
+    fn drop(&mut self) {
+        if self.child.try_wait().ok().flatten().is_none() {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+        if !self.unmounted
+            && Linux::default()
+                .mounts()
+                .is_ok_and(|mounts| mounts.iter().any(|mount| mount.target == self.target))
+        {
+            let _ = checked("timeout", args(["10s", "umount", "-l"], &self.target));
+        }
     }
 }
 
