@@ -1,0 +1,27 @@
+{
+  "name": "hddctl",
+  "version": "0.1.0",
+  "description": "Manage a sleeping JBOD anime library on Linux",
+  "license": "GPL-2.0-only",
+  "bin": {
+    "hddctl": "bin/hddctl.js"
+  },
+  "files": [
+    "bin"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Lunoriy/hddctl.git"
+  },
+  "keywords": [
+    "anime",
+    "hdparm",
+    "jbod",
+    "mergerfs",
+    "cli",
+    "tui"
+  ]
+}

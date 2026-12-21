@@ -1,27 +1,64 @@
 # hddctl
 
-hddctl manages a Linux JBOD anime library by disk serial. It mounts ext4 data drives, combines them with mergerfs using `category.create=epmfs`, and sets ATA standby timers with hdparm. The terminal dashboard uses fanotify for read activity, and a local SQLite catalog reports what a failed drive would take with it.
+hddctl manages a pool of anime HDDs on Linux. It mounts ext4 data disks, combines them with mergerfs, and keeps one show on one disk. It sets standby timers and wakes a disk only for the show you open.
 
-Build with `cargo build --release`.
+![hddctl dashboard](docs/screenshots/tui.png)
 
-Copy `pool.example.toml` to `pool.toml` and enter your serials and mount paths. Preview the changes with `hddctl plan`. Linux needs mergerfs, hdparm, util-linux, and e2fsprogs for disk management. Applying changes requires root. Preparing a signature-free disk also requires `prepare = true` and an explicit `--prepare` confirmation with its serial.
+The dashboard shows each disk's spin state, temperature, free space, and read and write heat over the last three minutes. `watch` records opens, SMART samples, and I/O. `scrub` rechecks file hashes beside `watch` so bitrot does not wait for a full verify. `lose` prints what a failed disk would take with it, and `wrapped` summarizes a year of disk activity.
 
-Run `hddctl watch` as root to track opens on the merged view. After 30 idle days by default, `apply` leaves unmounted cataloged disks on the cold shelf. Use `wake <show>` to mount one disk for a show and `shelve <drive>` to put it back manually.
+## Build
 
-Enable `binge_cache` to advise read-ahead for the next two episodes on already active mounts. Enable `habit_spin_up` to wake one likely disk before a consistent weekday viewing window.
+```sh
+cargo build --release
+```
 
-`dupes`, `gaps`, and `lose` support `--json`. Episode numbers without a season use season 1. Set an expected count with `set-count` and use `--season` for another season. Loss reports save a dated re-download list beside the catalog. A separate encode can keep an episode available while its lost release still needs re-downloading. File copies match by cataloged size and a shared path, anime filename, or CRC32 tag.
+The binary is `target/release/hddctl`. Add `--features fuse` to enable `views --mount`.
 
-`crc check` compares a file with its filename tag. `crc check --all` checks tagged catalog entries and reports unmounted disks.
+## Commands
 
-For disk intake, install the rule from `contrib/udev/` in `/etc/udev/rules.d/` and the service in `/etc/systemd/system/`. The service uses `/usr/local/bin/hddctl` and `/etc/hddctl/pool.toml`. Set `ntfy_topic` to enable approval notifications. Approve an arrival locally with the `intake confirm` command from its notification. Confirmed drives are saved in `pool.toml`.
+| Command | What it does |
+| --- | --- |
+| `plan` | Compare `pool.toml` with the live disks and merged view. |
+| `apply` | Mount disks, update mergerfs, and set standby timers. Needs root. `--dry-run` prints the plan; `--prepare SERIAL` confirms formatting a new disk. |
+| `watch` | Follow reads on the merged view and run playback tasks. |
+| `lose DRIVE` | Report what a disk failure would lose and write a dated re-download list. |
+| `intake event` / `intake confirm SERIAL` | Handle a new disk from udev and approve it. |
+| `scrub` | Check file hashes over the configured cycle with low I/O priority. |
+| `find TEXT` | Search titles, filenames, and release groups in the catalog. |
+| `health` | Check SMART trends and send alerts to the configured ntfy topic. |
+| `wrapped` | Summarize a UTC year of reads, opens, binges, and unused shows. |
+| `views` | Build the symlink view tree (`--mount` serves it over FUSE). |
+| `tui` | Open the dashboard. |
 
-`scan` establishes BLAKE3 baselines. `verify` compares file bytes with the catalog and `user.hddctl.blake3`. Run `scrub` alongside `watch` to spread checks on active, mounted disks over the configured cycle. `find` and `shelf list` read the local catalog with disks unmounted.
+Also available: `scan`, `verify`, `dupes`, `gaps`, `set-count`, `crc check`, `shelf list`, `wake SHOW`, `shelve DRIVE`, `fans`, `temp --hottest`.
 
-`watch` records SMART, disk I/O, and playback history. `health` checks SMART trends with `smartctl` and uses the configured ntfy topic for new act alerts. The TUI uses bpftrace when available and falls back to `/proc/diskstats`. `wrapped` summarizes recorded activity for a UTC year.
+## Configuration
 
-`fans` writes a fan2go stub. Bind the curve to your fan channels before enabling it. `temp --hottest` prints millidegrees Celsius and exits with an error when no awake drive supplies a reading.
+Copy `pool.example.toml` to `pool.toml` and list each disk by serial. Relative paths resolve beside the config file. The default path is `./pool.toml`; pass `--config FILE` to use another path, such as `/etc/hddctl/pool.toml`. See `contrib/udev/` for the intake rule and service.
 
-`hddctl views` refreshes a symlink tree beside `pool.toml` at `views/` by default. The views use numbered seasons and recorded playback starts. Add local studio names under `[view_studios]` or rescan files tagged with `user.hddctl.studio`. `catalog.json` lists the cataloged sizes and availability of link targets.
+Linux tools used at runtime: `mergerfs`, `hdparm`, `lsblk`, `mount`, `umount`, `mkfs.ext4`, `wipefs`, `smartctl`, and `fusermount3` for FUSE views.
 
-Build with `cargo build --release --features fuse` to serve the tree with `hddctl views --mount`. Refresh it from another terminal with `hddctl views` and stop it with `fusermount3 -u views`. The FUSE directories are read-only. Following a symlink uses the pool's own permissions.
+## Docker
+
+```sh
+docker build -t hddctl .
+docker run --rm -it --privileged --pid=host \
+  -v /dev:/dev -v /sys:/sys -v /mnt:/mnt \
+  -v /etc/hddctl:/etc/hddctl:ro \
+  hddctl --config /etc/hddctl/pool.toml plan
+```
+
+The image runs `hddctl` as its entrypoint. Add `-it` for the dashboard and replace `plan` with any command.
+
+## npx
+
+No install step is needed. The launcher downloads the release binary for your platform into `~/.cache/hddctl` on first run.
+
+```sh
+npx hddctl --config /etc/hddctl/pool.toml plan
+```
+
+## Packages
+
+- AUR: `hddctl` tracks tagged releases, `hddctl-git` tracks `main`.
+- GitHub releases include Linux x86_64 and aarch64 binaries and source archives.
