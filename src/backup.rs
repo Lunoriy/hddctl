@@ -79,9 +79,7 @@ pub(crate) fn refresh_with(pool: &Pool, drive: &Drive, linux: &Linux) -> Result<
 fn mounted_and_awake(linux: &Linux, drive: &Drive) -> Result<bool> {
     let mounts = linux.mounts().unwrap_or_default();
     let Some(mount) = mounts.iter().find(|mount| {
-        mount.target == drive.mount
-            && mount.filesystem == "ext4"
-            && mount.root == Path::new("/")
+        mount.target == drive.mount && mount.filesystem == "ext4" && mount.root == Path::new("/")
     }) else {
         return Ok(false);
     };
@@ -106,8 +104,7 @@ fn write_snapshot(pool: &Pool, mount: &Path) -> Result<()> {
     let config = fs::read(&pool.config_path)
         .with_context(|| format!("read {}", pool.config_path.display()))?;
     let backup_dir = mount.join(BACKUP_DIR);
-    fs::create_dir_all(&backup_dir)
-        .with_context(|| format!("create {}", backup_dir.display()))?;
+    fs::create_dir_all(&backup_dir).with_context(|| format!("create {}", backup_dir.display()))?;
 
     let snapshot_dir = tempfile::Builder::new()
         .prefix(".snapshot-tmp-")
@@ -257,7 +254,9 @@ pub(crate) fn snapshot_state(
     if let Err(error) = snapshot_header(&snapshot) {
         return SnapshotState::Unreadable(error.to_string());
     }
-    let snapshot_time = fs::metadata(&snapshot).and_then(|meta| meta.modified()).ok();
+    let snapshot_time = fs::metadata(&snapshot)
+        .and_then(|meta| meta.modified())
+        .ok();
     let catalog_time = fs::metadata(catalog).and_then(|meta| meta.modified()).ok();
     if let (Some(snapshot_time), Some(catalog_time)) = (snapshot_time, catalog_time)
         && snapshot_time < catalog_time
@@ -283,11 +282,7 @@ fn find_backup_dir(from: &Path) -> Result<PathBuf> {
     )
 }
 
-pub fn recover(
-    config_path: &Path,
-    options: &RecoverOptions,
-    mut output: impl Write,
-) -> Result<()> {
+pub fn recover(config_path: &Path, options: &RecoverOptions, mut output: impl Write) -> Result<()> {
     let backup_dir = find_backup_dir(&options.from)?;
     let snapshot_path = backup_dir.join(SNAPSHOT_NAME);
     let config_backup = backup_dir.join(CONFIG_NAME);
@@ -449,7 +444,10 @@ mod tests {
 
         // Partial temp names beside the snapshot must not affect restore.
         fs::create_dir_all(backup_dir.join(".snapshot-tmp-leftover"))?;
-        fs::write(backup_dir.join(".snapshot-tmp-leftover/catalog.snapshot"), b"partial")?;
+        fs::write(
+            backup_dir.join(".snapshot-tmp-leftover/catalog.snapshot"),
+            b"partial",
+        )?;
         fs::write(backup_dir.join(".pool.toml.tmp"), b"partial")?;
 
         let fresh = root.join("fresh");
@@ -465,8 +463,14 @@ mod tests {
         let text = String::from_utf8(output)?;
         ensure!(text.contains("Dry run"), "{text}");
         ensure!(text.contains("Snapshot:"), "{text}");
-        ensure!(text.contains("Would restore 1 files and 1 drives"), "{text}");
-        ensure!(!target_config.exists() && !target_catalog.exists(), "dry run wrote files");
+        ensure!(
+            text.contains("Would restore 1 files and 1 drives"),
+            "{text}"
+        );
+        ensure!(
+            !target_config.exists() && !target_catalog.exists(),
+            "dry run wrote files"
+        );
 
         // The .hddctl directory itself is also accepted as --from.
         let options = RecoverOptions {
@@ -482,7 +486,11 @@ mod tests {
             "restored pool.toml"
         );
         let snapshot = Catalog::open_read_only(&target_catalog)?.snapshot()?;
-        ensure!(snapshot.files.len() == 1, "restored files: {}", snapshot.files.len());
+        ensure!(
+            snapshot.files.len() == 1,
+            "restored files: {}",
+            snapshot.files.len()
+        );
         ensure!(snapshot.files[0].serial == "S1");
         ensure!(snapshot.files[0].path == Path::new("anime/Show - 01.mkv"));
         ensure!(snapshot.scanned.contains("S1"));
@@ -500,7 +508,10 @@ mod tests {
         let error = format!("{:#}", refused.expect_err("overwrite refused"));
         ensure!(error.contains("refusing to overwrite"), "{error}");
         ensure!(error.contains("--force"), "{error}");
-        ensure!(fs::read(&target_catalog)? == before, "refused restore changed catalog");
+        ensure!(
+            fs::read(&target_catalog)? == before,
+            "refused restore changed catalog"
+        );
         recover(
             &target_config,
             &RecoverOptions {
@@ -514,7 +525,10 @@ mod tests {
         let bad = root.join("bad");
         let bad_backup = bad.join("disk").join(BACKUP_DIR);
         fs::create_dir_all(&bad_backup)?;
-        fs::write(bad_backup.join(SNAPSHOT_NAME), b"not a sqlite catalog snapshot")?;
+        fs::write(
+            bad_backup.join(SNAPSHOT_NAME),
+            b"not a sqlite catalog snapshot",
+        )?;
         fs::copy(&pool.config_path, bad_backup.join(CONFIG_NAME))?;
         let bad_target = bad.join("fresh/pool.toml");
         let error = recover(
@@ -568,7 +582,10 @@ mod tests {
             !refresh_with(&pool, &pool.drives[0], &linux)?,
             "sleeping disk should be skipped"
         );
-        ensure!(!disk.join(BACKUP_DIR).exists(), "sleeping disk got a snapshot");
+        ensure!(
+            !disk.join(BACKUP_DIR).exists(),
+            "sleeping disk got a snapshot"
+        );
         Ok(())
     }
 }

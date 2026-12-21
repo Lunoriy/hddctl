@@ -8,9 +8,9 @@ pub(crate) use safety::{Progress, VerificationFile};
 pub use search::{Hit, find, shelf_list};
 pub(crate) use telemetry::{IoInterval, PlaybackInterval, SmartAttribute, SmartSample};
 pub use views::ViewAvailability;
-pub(crate) use views::ViewSnapshot;
 #[cfg(feature = "fuse")]
 pub(crate) use views::ViewFile;
+pub(crate) use views::ViewSnapshot;
 
 use crate::audit::Container;
 use crate::devices::open_beneath;
@@ -267,11 +267,7 @@ fn node_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<CatalogNode> {
     })
 }
 
-pub(crate) fn node_upsert(
-    conn: &Connection,
-    serial: &str,
-    node: &CatalogNode,
-) -> Result<()> {
+pub(crate) fn node_upsert(conn: &Connection, serial: &str, node: &CatalogNode) -> Result<()> {
     conn.execute(
         "INSERT INTO nodes (serial, path, parent, name, kind, size, mtime, mtime_nsec, mode, uid, gid, nlink, inode, target)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
@@ -323,7 +319,11 @@ pub(crate) fn node_delete(conn: &Connection, serial: &str, path: &Path) -> Resul
 }
 
 #[cfg(feature = "fuse")]
-pub(crate) fn nodes_by_inode(conn: &Connection, serial: &str, inode: u64) -> Result<Vec<CatalogNode>> {
+pub(crate) fn nodes_by_inode(
+    conn: &Connection,
+    serial: &str,
+    inode: u64,
+) -> Result<Vec<CatalogNode>> {
     if inode == 0 {
         return Ok(Vec::new());
     }
@@ -429,10 +429,8 @@ impl Catalog {
             "SELECT path, parent, name, kind, size, mtime, mtime_nsec, mode, uid, gid, nlink, target, inode
              FROM nodes WHERE serial = ?1 AND path = ?2",
         )?;
-        let mut rows = query.query_map(
-            params![serial, path.as_os_str().as_bytes()],
-            node_from_row,
-        )?;
+        let mut rows =
+            query.query_map(params![serial, path.as_os_str().as_bytes()], node_from_row)?;
         match rows.next() {
             Some(row) => Ok(Some(row?)),
             None => Ok(None),
@@ -452,7 +450,6 @@ impl Catalog {
             )?
             .collect::<rusqlite::Result<_>>()?)
     }
-
 
     pub fn cold_serials(path: &Path, idle_days: u32, now: i64) -> Result<HashSet<String>> {
         if !path.try_exists()? {
@@ -742,9 +739,8 @@ impl Catalog {
                 |row| row.get(0),
             )?;
             if has_counts {
-                let mut query = tx.prepare(
-                    "SELECT show_key, show, season, episodes FROM expected_counts",
-                )?;
+                let mut query =
+                    tx.prepare("SELECT show_key, show, season, episodes FROM expected_counts")?;
                 query
                     .query_map([], |row| {
                         Ok(AuditCount {
@@ -844,9 +840,7 @@ impl Catalog {
         root: &Path,
         validate_mount: impl Fn() -> Result<()>,
     ) -> Result<usize> {
-        Ok(self
-            .scan_diff(drive, root, validate_mount)?
-            .total)
+        Ok(self.scan_diff(drive, root, validate_mount)?.total)
     }
 
     pub(crate) fn scan_diff(
@@ -925,9 +919,8 @@ impl Catalog {
         validate_mount()?;
         let mut old_files: HashMap<PathBuf, (u64, i64, i64)> = HashMap::new();
         {
-            let mut query = tx.prepare(
-                "SELECT path, size, mtime, mtime_nsec FROM files WHERE serial = ?1",
-            )?;
+            let mut query =
+                tx.prepare("SELECT path, size, mtime, mtime_nsec FROM files WHERE serial = ?1")?;
             let rows = query.query_map([&drive.serial], |row| {
                 Ok((
                     path_from(row.get(0)?),
@@ -1008,8 +1001,7 @@ fn path_from(bytes: Vec<u8>) -> PathBuf {
 
 fn backfill_nodes(tx: &rusqlite::Transaction<'_>) -> Result<()> {
     let rows = {
-        let mut query =
-            tx.prepare("SELECT serial, path, size, mtime, mtime_nsec FROM files")?;
+        let mut query = tx.prepare("SELECT serial, path, size, mtime, mtime_nsec FROM files")?;
         query
             .query_map([], |row| {
                 Ok((
@@ -1034,10 +1026,7 @@ fn backfill_nodes(tx: &rusqlite::Transaction<'_>) -> Result<()> {
             let directory = index + 1 < components.len();
             let node = CatalogNode {
                 path: current.clone(),
-                parent: current
-                    .parent()
-                    .unwrap_or_else(|| Path::new(""))
-                    .to_owned(),
+                parent: current.parent().unwrap_or_else(|| Path::new("")).to_owned(),
                 name: current
                     .file_name()
                     .map(|name| name.as_bytes().to_vec())

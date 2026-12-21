@@ -1,6 +1,6 @@
+use super::Level;
 use super::{Outcome, Report, args, confirm_standby, missing_tools, ok, skip, warn};
 use crate::devices::{Block, Linux, Spin, checked, parse_spin};
-use super::Level;
 use crate::pool::{Drive, Pool, matching_disk, merge_mount, mounted_readable_drive};
 use anyhow::{Context, Result, ensure};
 use serde_json::Value;

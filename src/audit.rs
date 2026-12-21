@@ -319,7 +319,10 @@ impl ShowInventory {
         let mismatch = expected
             .zip(detected)
             .filter(|(expected, detected)| expected != detected);
-        let record = row.header_record.as_deref().and_then(HeaderRecord::from_json);
+        let record = row
+            .header_record
+            .as_deref()
+            .and_then(HeaderRecord::from_json);
         let usable = row.size != 0 && !name.incomplete && mismatch.is_none();
         let mut problems = Vec::new();
         if options.broken {
@@ -344,10 +347,7 @@ impl ShowInventory {
                     }),
                     (Some(_), Some(record)) => match record.status {
                         HeaderStatus::NoHeader => problems.push(Problem::NoHeader {
-                            reason: record
-                                .reason
-                                .clone()
-                                .unwrap_or_else(|| "no header".into()),
+                            reason: record.reason.clone().unwrap_or_else(|| "no header".into()),
                         }),
                         HeaderStatus::Ok => match record.header.as_ref() {
                             Some(header) => {

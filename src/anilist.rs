@@ -139,7 +139,11 @@ fn execute(
             continue;
         }
         let Some(episodes) = media.episodes.filter(|episodes| *episodes > 0) else {
-            writeln!(output, "Skipped {}: AniList has no episode count.", show.show)?;
+            writeln!(
+                output,
+                "Skipped {}: AniList has no episode count.",
+                show.show
+            )?;
             continue;
         };
         if episodes > MAX_EPISODE {
@@ -217,9 +221,11 @@ impl CacheFile {
 
     fn save(&self, path: &Path) -> Result<()> {
         let json = serde_json::to_vec_pretty(self)?;
-        if let Some(parent) = path.parent().filter(|parent| !parent.as_os_str().is_empty()) {
-            fs::create_dir_all(parent)
-                .with_context(|| format!("create {}", parent.display()))?;
+        if let Some(parent) = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+        {
+            fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
         }
         fs::write(path, json).with_context(|| format!("write {}", path.display()))?;
         Ok(())
@@ -550,18 +556,18 @@ mod tests {
         let mut output = Vec::new();
         execute(&catalog, true, &config(&server, dir.path()), &mut output)?;
         let text = String::from_utf8(output)?;
-        assert!(text.contains("Already set Frieren S01: 12 episodes."), "{text}");
+        assert!(
+            text.contains("Already set Frieren S01: 12 episodes."),
+            "{text}"
+        );
         assert_eq!(server.requests.load(Ordering::SeqCst), 1);
         Ok(())
     }
 
     #[test]
     fn sync_preserves_manual_counts_and_overwrites_anilist_counts() -> Result<()> {
-        let (dir, catalog_path, _) = fixture(&[
-            "Frieren - 01.mkv",
-            "Frieren S02E01.mkv",
-            "Berserk - 01.mkv",
-        ])?;
+        let (dir, catalog_path, _) =
+            fixture(&["Frieren - 01.mkv", "Frieren S02E01.mkv", "Berserk - 01.mkv"])?;
         let server = mock_server(|search| match search {
             "Frieren" => (200, media(Some(28), "TV")),
             _ => (200, media(Some(12), "TV")),
@@ -627,7 +633,10 @@ mod tests {
         let mut output = Vec::new();
         execute(&catalog, true, &config(&server, dir.path()), &mut output)?;
         let text = String::from_utf8(output)?;
-        assert!(text.contains("Skipped Mystery: AniList has no episode count."), "{text}");
+        assert!(
+            text.contains("Skipped Mystery: AniList has no episode count."),
+            "{text}"
+        );
         assert!(text.contains("Skipped Ova Show: OVA"), "{text}");
         let entries = catalog.count_entries()?;
         assert_eq!(entries.len(), 1);
@@ -645,7 +654,10 @@ mod tests {
         let mut output = Vec::new();
         execute(&catalog, false, &config(&server, dir.path()), &mut output)?;
         let text = String::from_utf8(output)?;
-        assert!(text.contains("Would set Frieren S01: 12 episodes."), "{text}");
+        assert!(
+            text.contains("Would set Frieren S01: 12 episodes."),
+            "{text}"
+        );
         assert!(catalog.count_entries()?.is_empty());
         assert_eq!(fs::read(&catalog_path)?, before);
         Ok(())
@@ -662,7 +674,10 @@ mod tests {
         let mut output = Vec::new();
         execute(&catalog, true, &config(&server, dir.path()), &mut output)?;
         let text = String::from_utf8(output)?;
-        assert!(text.contains("Failed Broken: AniList returned HTTP 500"), "{text}");
+        assert!(
+            text.contains("Failed Broken: AniList returned HTTP 500"),
+            "{text}"
+        );
         assert!(text.contains("Set Frieren S01: 12 episodes."), "{text}");
         assert_eq!(catalog.count_entries()?.len(), 1);
         assert!(server.requests.load(Ordering::SeqCst) >= 2);

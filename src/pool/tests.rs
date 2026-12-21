@@ -349,7 +349,12 @@ fn stale_wake_preview_never_applies_a_changed_plan() -> Result<()> {
         "Frieren",
         Some((&drive.serial, &preview)),
     );
-    assert!(result.unwrap_err().to_string().contains("wake plan changed"));
+    assert!(
+        result
+            .unwrap_err()
+            .to_string()
+            .contains("wake plan changed")
+    );
     assert!(host.ran.is_empty());
     Ok(())
 }

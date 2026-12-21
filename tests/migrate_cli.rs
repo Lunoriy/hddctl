@@ -46,7 +46,11 @@ impl Watcher {
     fn new() -> Result<Self> {
         // SAFETY: inotify_init1 returns a new descriptor on success.
         let fd = unsafe { libc::inotify_init1(libc::IN_CLOEXEC | libc::IN_NONBLOCK) };
-        ensure!(fd >= 0, "inotify_init1: {}", std::io::Error::last_os_error());
+        ensure!(
+            fd >= 0,
+            "inotify_init1: {}",
+            std::io::Error::last_os_error()
+        );
         // SAFETY: fd is owned by this test and is wrapped exactly once.
         Ok(Self {
             file: unsafe { File::from_raw_fd(fd) },
@@ -57,7 +61,11 @@ impl Watcher {
         let path = CString::new(path.as_os_str().as_bytes())?;
         // SAFETY: the descriptor is live and path is a valid C string.
         let wd = unsafe { libc::inotify_add_watch(self.file.as_raw_fd(), path.as_ptr(), mask) };
-        ensure!(wd >= 0, "inotify_add_watch: {}", std::io::Error::last_os_error());
+        ensure!(
+            wd >= 0,
+            "inotify_add_watch: {}",
+            std::io::Error::last_os_error()
+        );
         Ok(())
     }
 
@@ -130,7 +138,15 @@ case "$*" in
 esac
 cat lsblk.json"#,
         )?;
-        for tool in ["hdparm", "blkid", "wipefs", "mount", "umount", "systemctl", "mergerfs"] {
+        for tool in [
+            "hdparm",
+            "blkid",
+            "wipefs",
+            "mount",
+            "umount",
+            "systemctl",
+            "mergerfs",
+        ] {
             write_script(&bin.join(tool), "touch probed; exit 71")?;
         }
         let mounts = format!(
@@ -174,7 +190,10 @@ cat lsblk.json"#,
             .env("HDDCTL_MOUNTS", self.root.join("mounts"))
             .env("HDDCTL_SYSFS", self.root.join("sys"))
             .env("HDDCTL_UDEV_DATA", self.root.join("udev"))
-            .env("HDDCTL_MIGRATE_JOURNAL", self.root.join("migrate-journal.json"));
+            .env(
+                "HDDCTL_MIGRATE_JOURNAL",
+                self.root.join("migrate-journal.json"),
+            );
         for (key, value) in envs {
             command.env(key, value);
         }
@@ -218,7 +237,10 @@ fn migrate_dry_run_is_read_only_and_prints_json_plan() -> Result<()> {
     let file_mask = libc::IN_OPEN | libc::IN_MODIFY | libc::IN_CLOSE_WRITE | libc::IN_ATTRIB;
     for branch in &fixture.branches {
         watcher.add(branch, directory_mask)?;
-        for entry in walkdir::WalkDir::new(branch).follow_links(false).min_depth(1) {
+        for entry in walkdir::WalkDir::new(branch)
+            .follow_links(false)
+            .min_depth(1)
+        {
             let entry = entry?;
             if entry.file_type().is_file() {
                 watcher.add(entry.path(), file_mask)?;
@@ -267,8 +289,14 @@ fn migrate_dry_run_is_read_only_and_prints_json_plan() -> Result<()> {
         ]
     );
 
-    assert!(!fixture.root.join("probed").exists(), "dry-run called a probe");
-    assert!(watcher.events()?.is_empty(), "dry-run touched watched paths");
+    assert!(
+        !fixture.root.join("probed").exists(),
+        "dry-run called a probe"
+    );
+    assert!(
+        watcher.events()?.is_empty(),
+        "dry-run touched watched paths"
+    );
     assert_eq!(tree(&fixture.root)?, before);
     assert!(!fixture.root.join("catalog.sqlite3").exists());
     Ok(())
@@ -326,7 +354,10 @@ fn migrate_skips_a_sleeping_branch_and_uses_the_catalog_index() -> Result<()> {
     let output = fixture.command(&["migrate", "--dry-run", "--json"])?;
     let plan: Value = serde_json::from_slice(&success(output)?)?;
     assert!(watcher.events()?.is_empty(), "sleeping branch was opened");
-    assert!(!fixture.root.join("probed").exists(), "sleeping disk was probed");
+    assert!(
+        !fixture.root.join("probed").exists(),
+        "sleeping disk was probed"
+    );
     assert_eq!(plan["branches"][1]["sleeping"], true);
     assert_eq!(plan["branches"][1]["skipped"], "skipped, disk asleep");
     assert_eq!(plan["branches"][1]["free_bytes"], Value::Null);
@@ -392,8 +423,13 @@ fn migrate_apply_then_rollback_restores_regular_branches() -> Result<()> {
         fs::read(fixture.branches[0].join("anime/Show/Show - 02.mkv"))?,
         b"second episode is longer"
     );
-    assert!(!fixture.branches[1].join("anime/Show/Show - 02.mkv").exists());
-    let journal: Value = serde_json::from_slice(&fs::read(fixture.root.join("migrate-journal.json"))?)?;
+    assert!(
+        !fixture.branches[1]
+            .join("anime/Show/Show - 02.mkv")
+            .exists()
+    );
+    let journal: Value =
+        serde_json::from_slice(&fs::read(fixture.root.join("migrate-journal.json"))?)?;
     assert_eq!(journal["shows"][0]["state"], "done");
     assert_eq!(journal["shows"][0]["steps"][0]["state"], "moved");
 
@@ -403,7 +439,8 @@ fn migrate_apply_then_rollback_restores_regular_branches() -> Result<()> {
     let mut after = tree(&fixture.branches[0])?;
     after.extend(tree(&fixture.branches[1])?);
     assert_eq!(after, before);
-    let journal: Value = serde_json::from_slice(&fs::read(fixture.root.join("migrate-journal.json"))?)?;
+    let journal: Value =
+        serde_json::from_slice(&fs::read(fixture.root.join("migrate-journal.json"))?)?;
     assert_eq!(journal["shows"][0]["state"], "rolled_back");
     assert_eq!(journal["shows"][0]["steps"][0]["state"], "rolled_back");
     Ok(())
@@ -427,14 +464,16 @@ fn migrate_apply_resumes_after_crash_on_regular_branches() -> Result<()> {
         &[("HDDCTL_MIGRATE_TEST_CRASH_AFTER_FILES", "1")],
     )?;
     assert_eq!(crash.status.code(), Some(86), "{}", output_text(&crash));
-    let journal: Value = serde_json::from_slice(&fs::read(fixture.root.join("migrate-journal.json"))?)?;
+    let journal: Value =
+        serde_json::from_slice(&fs::read(fixture.root.join("migrate-journal.json"))?)?;
     assert_eq!(journal["shows"][0]["state"], "in_progress");
     assert_eq!(journal["shows"][0]["steps"][0]["state"], "moved");
     assert_eq!(journal["shows"][1]["state"], "pending");
 
     let output = fixture.command(&["migrate", "--resume"])?;
     success(output)?;
-    let journal: Value = serde_json::from_slice(&fs::read(fixture.root.join("migrate-journal.json"))?)?;
+    let journal: Value =
+        serde_json::from_slice(&fs::read(fixture.root.join("migrate-journal.json"))?)?;
     let shows = journal["shows"].as_array().unwrap();
     assert!(shows.iter().all(|show| show["state"] == "done"));
     assert!(
@@ -468,8 +507,13 @@ fn migrate_apply_verification_failure_keeps_regular_source() -> Result<()> {
         fs::read(fixture.branches[1].join("anime/Show/Show - 02.mkv"))?,
         vec![7_u8; 64]
     );
-    assert!(!fixture.branches[0].join("anime/Show/Show - 02.mkv").exists());
-    let journal: Value = serde_json::from_slice(&fs::read(fixture.root.join("migrate-journal.json"))?)?;
+    assert!(
+        !fixture.branches[0]
+            .join("anime/Show/Show - 02.mkv")
+            .exists()
+    );
+    let journal: Value =
+        serde_json::from_slice(&fs::read(fixture.root.join("migrate-journal.json"))?)?;
     assert_eq!(journal["shows"][0]["state"], "failed");
     assert_eq!(journal["shows"][0]["steps"][0]["state"], "failed");
     Ok(())

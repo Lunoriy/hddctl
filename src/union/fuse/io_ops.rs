@@ -55,8 +55,7 @@ fn ensure_parents(
                 .create(&path)
                 .map_err(|error| fuse_err(io_error(&error)))?;
         }
-        let metadata =
-            fs::symlink_metadata(&path).map_err(|error| fuse_err(io_error(&error)))?;
+        let metadata = fs::symlink_metadata(&path).map_err(|error| fuse_err(io_error(&error)))?;
         node_upsert(
             tx,
             serial,
@@ -310,7 +309,12 @@ impl PoolFs {
             }
             if open.written && !self.layout.read_only {
                 let branch_path = self.layout.branch_path(open.branch, &open.relative);
-                refresh_header(&mut self.catalog, &open.serial, &open.relative, &branch_path);
+                refresh_header(
+                    &mut self.catalog,
+                    &open.serial,
+                    &open.relative,
+                    &branch_path,
+                );
                 self.refresh_snapshot(&open.serial);
             }
         }
@@ -365,7 +369,12 @@ impl PoolFs {
             && !self.layout.read_only
         {
             let branch_path = self.layout.branch_path(open.branch, &open.relative);
-            refresh_header(&mut self.catalog, &open.serial, &open.relative, &branch_path);
+            refresh_header(
+                &mut self.catalog,
+                &open.serial,
+                &open.relative,
+                &branch_path,
+            );
             self.refresh_snapshot(&open.serial);
         }
         reply.ok();
@@ -431,13 +440,7 @@ impl PoolFs {
                     },
                 );
                 let node = CatalogNode::from_metadata(&open_relative, &metadata, None);
-                reply.created(
-                    &TTL,
-                    &Self::node_attr(&node, ino),
-                    0,
-                    handle,
-                    DIRECT_IO,
-                );
+                reply.created(&TTL, &Self::node_attr(&node, ino), 0, handle, DIRECT_IO);
             });
             return;
         }
@@ -458,24 +461,26 @@ impl PoolFs {
         let layout = self.layout.clone();
         let serial = self.drives[branch].serial.clone();
         let mapped_for_tx = mapped.clone();
-        let result = self.catalog.with_transaction(|tx| -> anyhow::Result<(std::fs::File, CatalogNode)> {
-            ensure_parents(tx, &layout, &serial, branch, &mapped_for_tx)?;
-            let path = layout.branch_path(branch, &mapped_for_tx);
-            let mut options = OpenOptions::new();
-            options
-                .read(read)
-                .write(write || flags & libc::O_ACCMODE != libc::O_RDONLY)
-                .create_new(true)
-                .mode((mode & 0o7777) & !umask);
-            let file = options
-                .open(&path)
-                .map_err(|error| fuse_err(io_error(&error)))?;
-            let metadata = file
-                .metadata()
-                .map_err(|error| fuse_err(io_error(&error)))?;
-            let node = store_file(tx, &serial, &mapped_for_tx, &path, &metadata)?;
-            Ok((file, node))
-        });
+        let result =
+            self.catalog
+                .with_transaction(|tx| -> anyhow::Result<(std::fs::File, CatalogNode)> {
+                    ensure_parents(tx, &layout, &serial, branch, &mapped_for_tx)?;
+                    let path = layout.branch_path(branch, &mapped_for_tx);
+                    let mut options = OpenOptions::new();
+                    options
+                        .read(read)
+                        .write(write || flags & libc::O_ACCMODE != libc::O_RDONLY)
+                        .create_new(true)
+                        .mode((mode & 0o7777) & !umask);
+                    let file = options
+                        .open(&path)
+                        .map_err(|error| fuse_err(io_error(&error)))?;
+                    let metadata = file
+                        .metadata()
+                        .map_err(|error| fuse_err(io_error(&error)))?;
+                    let node = store_file(tx, &serial, &mapped_for_tx, &path, &metadata)?;
+                    Ok((file, node))
+                });
         let (file, node) = match result {
             Ok(value) => value,
             Err(error) => {
@@ -522,10 +527,7 @@ impl PoolFs {
         reply: ReplyAttr,
     ) {
         if self.layout.read_only
-            && (size.is_some()
-                || mode.is_some()
-                || uid.is_some()
-                || gid.is_some())
+            && (size.is_some() || mode.is_some() || uid.is_some() || gid.is_some())
         {
             return reply.error(libc::EROFS);
         }
@@ -545,51 +547,61 @@ impl PoolFs {
         let layout = self.layout.clone();
         let serial = self.drives[branch].serial.clone();
         let open = fh.and_then(|fh| self.open_file(fh));
-        let result = self.catalog.with_transaction(|tx| -> anyhow::Result<CatalogNode> {
-            let path = layout.branch_path(branch, &mapped);
-            if let Some(size) = size {
-                if node.kind == NodeKind::Directory {
-                    return Err(fuse_err(libc::EISDIR));
+        let result = self
+            .catalog
+            .with_transaction(|tx| -> anyhow::Result<CatalogNode> {
+                let path = layout.branch_path(branch, &mapped);
+                if let Some(size) = size {
+                    if node.kind == NodeKind::Directory {
+                        return Err(fuse_err(libc::EISDIR));
+                    }
+                    let result = if let Some(open) = &open {
+                        open.file.set_len(size)
+                    } else {
+                        OpenOptions::new()
+                            .write(true)
+                            .open(&path)
+                            .and_then(|file| file.set_len(size))
+                    };
+                    result.map_err(|error| fuse_err(io_error(&error)))?;
                 }
-                let result = if let Some(open) = &open {
-                    open.file.set_len(size)
+                if let Some(mode) = mode {
+                    fs::set_permissions(&path, Permissions::from_mode(mode & 0o7777))
+                        .map_err(|error| fuse_err(io_error(&error)))?;
+                }
+                if uid.is_some() || gid.is_some() {
+                    let c_path = CString::new(path.as_os_str().as_bytes())
+                        .map_err(|_| fuse_err(libc::EINVAL))?;
+                    let owner = uid.unwrap_or(node.uid);
+                    let group = gid.unwrap_or(node.gid);
+                    // SAFETY: c_path is a live C string.
+                    if unsafe { libc::chown(c_path.as_ptr(), owner, group) } != 0 {
+                        return Err(fuse_err(io_error(&io::Error::last_os_error())));
+                    }
+                }
+                let metadata =
+                    fs::symlink_metadata(&path).map_err(|error| fuse_err(io_error(&error)))?;
+                let target = if metadata.file_type().is_symlink() {
+                    fs::read_link(&path).ok()
                 } else {
-                    OpenOptions::new()
-                        .write(true)
-                        .open(&path)
-                        .and_then(|file| file.set_len(size))
+                    None
                 };
-                result.map_err(|error| fuse_err(io_error(&error)))?;
-            }
-            if let Some(mode) = mode {
-                fs::set_permissions(&path, Permissions::from_mode(mode & 0o7777))
-                    .map_err(|error| fuse_err(io_error(&error)))?;
-            }
-            if uid.is_some() || gid.is_some() {
-                let c_path = CString::new(path.as_os_str().as_bytes())
-                    .map_err(|_| fuse_err(libc::EINVAL))?;
-                let owner = uid.unwrap_or(node.uid);
-                let group = gid.unwrap_or(node.gid);
-                // SAFETY: c_path is a live C string.
-                if unsafe { libc::chown(c_path.as_ptr(), owner, group) } != 0 {
-                    return Err(fuse_err(io_error(&io::Error::last_os_error())));
+                let new_node = CatalogNode::from_metadata(&mapped, &metadata, target.as_deref());
+                node_upsert(tx, &serial, &new_node)?;
+                if new_node.kind == NodeKind::File {
+                    let studio = studio_at(&path);
+                    file_upsert(
+                        tx,
+                        &serial,
+                        &mapped,
+                        &metadata,
+                        None,
+                        None,
+                        studio.as_deref(),
+                    )?;
                 }
-            }
-            let metadata =
-                fs::symlink_metadata(&path).map_err(|error| fuse_err(io_error(&error)))?;
-            let target = if metadata.file_type().is_symlink() {
-                fs::read_link(&path).ok()
-            } else {
-                None
-            };
-            let new_node = CatalogNode::from_metadata(&mapped, &metadata, target.as_deref());
-            node_upsert(tx, &serial, &new_node)?;
-            if new_node.kind == NodeKind::File {
-                let studio = studio_at(&path);
-                file_upsert(tx, &serial, &mapped, &metadata, None, None, studio.as_deref())?;
-            }
-            Ok(new_node)
-        });
+                Ok(new_node)
+            });
         match result {
             Ok(node) => {
                 if size.is_some() && !self.layout.read_only {
@@ -710,19 +722,21 @@ impl PoolFs {
         let layout = self.layout.clone();
         let serial = self.drives[branch].serial.clone();
         let mapped_for_tx = mapped.clone();
-        let result = self.catalog.with_transaction(|tx| -> anyhow::Result<CatalogNode> {
-            ensure_parents(tx, &layout, &serial, branch, &mapped_for_tx)?;
-            let path = layout.branch_path(branch, &mapped_for_tx);
-            fs::DirBuilder::new()
-                .mode((mode & 0o7777) & !umask)
-                .create(&path)
-                .map_err(|error| fuse_err(io_error(&error)))?;
-            let metadata =
-                fs::symlink_metadata(&path).map_err(|error| fuse_err(io_error(&error)))?;
-            let node = CatalogNode::from_metadata(&mapped_for_tx, &metadata, None);
-            node_upsert(tx, &serial, &node)?;
-            Ok(node)
-        });
+        let result = self
+            .catalog
+            .with_transaction(|tx| -> anyhow::Result<CatalogNode> {
+                ensure_parents(tx, &layout, &serial, branch, &mapped_for_tx)?;
+                let path = layout.branch_path(branch, &mapped_for_tx);
+                fs::DirBuilder::new()
+                    .mode((mode & 0o7777) & !umask)
+                    .create(&path)
+                    .map_err(|error| fuse_err(io_error(&error)))?;
+                let metadata =
+                    fs::symlink_metadata(&path).map_err(|error| fuse_err(io_error(&error)))?;
+                let node = CatalogNode::from_metadata(&mapped_for_tx, &metadata, None);
+                node_upsert(tx, &serial, &node)?;
+                Ok(node)
+            });
         let node = match result {
             Ok(node) => node,
             Err(error) => {
@@ -736,7 +750,13 @@ impl PoolFs {
         reply.entry(&TTL, &Self::node_attr(&node, ino), 0);
     }
 
-    pub(super) fn symlink_inner(&mut self, parent: u64, name: &OsStr, target: &Path, reply: ReplyEntry) {
+    pub(super) fn symlink_inner(
+        &mut self,
+        parent: u64,
+        name: &OsStr,
+        target: &Path,
+        reply: ReplyEntry,
+    ) {
         if self.layout.read_only {
             return reply.error(libc::EROFS);
         }
@@ -765,16 +785,18 @@ impl PoolFs {
         let serial = self.drives[branch].serial.clone();
         let mapped_for_tx = mapped.clone();
         let target = target.to_owned();
-        let result = self.catalog.with_transaction(|tx| -> anyhow::Result<CatalogNode> {
-            ensure_parents(tx, &layout, &serial, branch, &mapped_for_tx)?;
-            let path = layout.branch_path(branch, &mapped_for_tx);
-            symlink(&target, &path).map_err(|error| fuse_err(io_error(&error)))?;
-            let metadata =
-                fs::symlink_metadata(&path).map_err(|error| fuse_err(io_error(&error)))?;
-            let node = CatalogNode::from_metadata(&mapped_for_tx, &metadata, Some(&target));
-            node_upsert(tx, &serial, &node)?;
-            Ok(node)
-        });
+        let result = self
+            .catalog
+            .with_transaction(|tx| -> anyhow::Result<CatalogNode> {
+                ensure_parents(tx, &layout, &serial, branch, &mapped_for_tx)?;
+                let path = layout.branch_path(branch, &mapped_for_tx);
+                symlink(&target, &path).map_err(|error| fuse_err(io_error(&error)))?;
+                let metadata =
+                    fs::symlink_metadata(&path).map_err(|error| fuse_err(io_error(&error)))?;
+                let node = CatalogNode::from_metadata(&mapped_for_tx, &metadata, Some(&target));
+                node_upsert(tx, &serial, &node)?;
+                Ok(node)
+            });
         let node = match result {
             Ok(node) => node,
             Err(error) => {
@@ -826,32 +848,31 @@ impl PoolFs {
         if let Err(code) = self.check_parent_directory(&destination) {
             return reply.error(code);
         }
-        let destination_relative = if let Some((destination_branch, rest)) =
-            self.layout.branch_view(&destination)
-        {
-            if destination_branch != branch {
-                return reply.error(libc::EXDEV);
-            }
-            rest
-        } else {
-            match self.pinned_parent(&destination) {
-                Ok(Some(pinned)) if pinned != branch => return reply.error(libc::EXDEV),
-                Ok(_) => {}
-                Err(code) => return reply.error(code),
-            }
-            if let Some(parent) = destination.parent()
-                && !parent.as_os_str().is_empty()
-            {
-                match self.find_node(parent) {
-                    Ok((parent_branch, _, _)) if parent_branch != branch => {
-                        return reply.error(libc::EXDEV);
-                    }
+        let destination_relative =
+            if let Some((destination_branch, rest)) = self.layout.branch_view(&destination) {
+                if destination_branch != branch {
+                    return reply.error(libc::EXDEV);
+                }
+                rest
+            } else {
+                match self.pinned_parent(&destination) {
+                    Ok(Some(pinned)) if pinned != branch => return reply.error(libc::EXDEV),
                     Ok(_) => {}
                     Err(code) => return reply.error(code),
                 }
-            }
-            destination.clone()
-        };
+                if let Some(parent) = destination.parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    match self.find_node(parent) {
+                        Ok((parent_branch, _, _)) if parent_branch != branch => {
+                            return reply.error(libc::EXDEV);
+                        }
+                        Ok(_) => {}
+                        Err(code) => return reply.error(code),
+                    }
+                }
+                destination.clone()
+            };
         if !self.branch_available(branch) {
             return reply.error(libc::EIO);
         }
@@ -859,38 +880,52 @@ impl PoolFs {
         let serial = self.drives[branch].serial.clone();
         let destination_for_tx = destination_relative.clone();
         let mapped_for_tx = mapped.clone();
-        let result = self.catalog.with_transaction(|tx| -> anyhow::Result<CatalogNode> {
-            let from = layout.branch_path(branch, &mapped_for_tx);
-            let to = layout.branch_path(branch, &destination_for_tx);
-            fs::hard_link(&from, &to).map_err(|error| fuse_err(io_error(&error)))?;
-            let metadata =
-                fs::symlink_metadata(&to).map_err(|error| fuse_err(io_error(&error)))?;
-            let target = if metadata.file_type().is_symlink() {
-                fs::read_link(&to).ok()
-            } else {
-                None
-            };
-            let new_node =
-                CatalogNode::from_metadata(&destination_for_tx, &metadata, target.as_deref());
-            node_upsert(tx, &serial, &new_node)?;
-            if new_node.kind == NodeKind::File {
-                let studio = studio_at(&to);
-                file_upsert(tx, &serial, &destination_for_tx, &metadata, None, None, studio.as_deref())?;
-            }
-            let source_metadata =
-                fs::symlink_metadata(&from).map_err(|error| fuse_err(io_error(&error)))?;
-            let source_target = if source_metadata.file_type().is_symlink() {
-                fs::read_link(&from).ok()
-            } else {
-                None
-            };
-            node_upsert(
-                tx,
-                &serial,
-                &CatalogNode::from_metadata(&mapped_for_tx, &source_metadata, source_target.as_deref()),
-            )?;
-            Ok(new_node)
-        });
+        let result = self
+            .catalog
+            .with_transaction(|tx| -> anyhow::Result<CatalogNode> {
+                let from = layout.branch_path(branch, &mapped_for_tx);
+                let to = layout.branch_path(branch, &destination_for_tx);
+                fs::hard_link(&from, &to).map_err(|error| fuse_err(io_error(&error)))?;
+                let metadata =
+                    fs::symlink_metadata(&to).map_err(|error| fuse_err(io_error(&error)))?;
+                let target = if metadata.file_type().is_symlink() {
+                    fs::read_link(&to).ok()
+                } else {
+                    None
+                };
+                let new_node =
+                    CatalogNode::from_metadata(&destination_for_tx, &metadata, target.as_deref());
+                node_upsert(tx, &serial, &new_node)?;
+                if new_node.kind == NodeKind::File {
+                    let studio = studio_at(&to);
+                    file_upsert(
+                        tx,
+                        &serial,
+                        &destination_for_tx,
+                        &metadata,
+                        None,
+                        None,
+                        studio.as_deref(),
+                    )?;
+                }
+                let source_metadata =
+                    fs::symlink_metadata(&from).map_err(|error| fuse_err(io_error(&error)))?;
+                let source_target = if source_metadata.file_type().is_symlink() {
+                    fs::read_link(&from).ok()
+                } else {
+                    None
+                };
+                node_upsert(
+                    tx,
+                    &serial,
+                    &CatalogNode::from_metadata(
+                        &mapped_for_tx,
+                        &source_metadata,
+                        source_target.as_deref(),
+                    ),
+                )?;
+                Ok(new_node)
+            });
         let new_node = match result {
             Ok(node) => node,
             Err(error) => return reply.error(code_of(&error)),
@@ -900,7 +935,13 @@ impl PoolFs {
         reply.entry(&TTL, &Self::node_attr(&new_node, ino), 0);
     }
 
-    pub(super) fn unlink_inner(&mut self, _: &Request<'_>, parent: u64, name: &OsStr, reply: ReplyEmpty) {
+    pub(super) fn unlink_inner(
+        &mut self,
+        _: &Request<'_>,
+        parent: u64,
+        name: &OsStr,
+        reply: ReplyEmpty,
+    ) {
         if self.layout.read_only {
             return reply.error(libc::EROFS);
         }
@@ -952,7 +993,13 @@ impl PoolFs {
         }
     }
 
-    pub(super) fn rmdir_inner(&mut self, _: &Request<'_>, parent: u64, name: &OsStr, reply: ReplyEmpty) {
+    pub(super) fn rmdir_inner(
+        &mut self,
+        _: &Request<'_>,
+        parent: u64,
+        name: &OsStr,
+        reply: ReplyEmpty,
+    ) {
         if self.layout.read_only {
             return reply.error(libc::EROFS);
         }
@@ -1082,7 +1129,10 @@ impl PoolFs {
                 }
             }
             for old in &moved {
-                let suffix = old.path.strip_prefix(&mapped_for_tx).unwrap_or(Path::new(""));
+                let suffix = old
+                    .path
+                    .strip_prefix(&mapped_for_tx)
+                    .unwrap_or(Path::new(""));
                 let new_path = if suffix.as_os_str().is_empty() {
                     destination_for_tx.clone()
                 } else {
@@ -1100,7 +1150,15 @@ impl PoolFs {
                 node_upsert(tx, &serial, &new_node)?;
                 if new_node.kind == NodeKind::File {
                     let studio = studio_at(&branch_path);
-                    file_upsert(tx, &serial, &new_path, &metadata, None, None, studio.as_deref())?;
+                    file_upsert(
+                        tx,
+                        &serial,
+                        &new_path,
+                        &metadata,
+                        None,
+                        None,
+                        studio.as_deref(),
+                    )?;
                 }
             }
             Ok(())

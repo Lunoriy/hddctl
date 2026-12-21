@@ -96,7 +96,10 @@ pub(crate) fn inspect_open(file: &mut File, path: &Path) -> (Option<&'static str
             );
         }
     };
-    let empty = file.metadata().map(|metadata| metadata.len() == 0).unwrap_or(false);
+    let empty = file
+        .metadata()
+        .map(|metadata| metadata.len() == 0)
+        .unwrap_or(false);
     let record = if signature == "unknown" {
         HeaderRecord::no_header(if empty {
             "empty file"
@@ -155,7 +158,8 @@ fn parse_matroska(file: &mut File) -> Result<MediaHeader, String> {
                 if child == CLUSTER {
                     break;
                 }
-                let child_end = element_end(file.stream_position().map_err(io_error)?, child_size, end)?;
+                let child_end =
+                    element_end(file.stream_position().map_err(io_error)?, child_size, end)?;
                 if child == INFO || child == TRACKS {
                     let current = file.stream_position().map_err(io_error)?;
                     let payload = read_payload(file, child_end - current)?;
@@ -204,7 +208,8 @@ fn read_file_element(file: &mut File) -> Result<(u64, Option<u64>), String> {
 
 fn read_file_vint(file: &mut File, keep_marker: bool) -> Result<(u64, bool), String> {
     let mut first = [0u8; 1];
-    file.read_exact(&mut first).map_err(|_| "truncated element".to_string())?;
+    file.read_exact(&mut first)
+        .map_err(|_| "truncated element".to_string())?;
     let width = first[0].leading_zeros() as usize + 1;
     if width > 8 {
         return Err("invalid variable integer".into());
@@ -274,7 +279,11 @@ fn next_element<'a>(data: &'a [u8], position: &mut usize) -> Result<(u64, &'a [u
     Ok((id, payload))
 }
 
-fn read_slice_vint(data: &[u8], position: &mut usize, keep_marker: bool) -> Result<(u64, bool), String> {
+fn read_slice_vint(
+    data: &[u8],
+    position: &mut usize,
+    keep_marker: bool,
+) -> Result<(u64, bool), String> {
     let first = *data.get(*position).ok_or("truncated element")?;
     let width = first.leading_zeros() as usize + 1;
     if width > 8 || *position + width > data.len() {
@@ -369,7 +378,9 @@ fn parse_track_entry(data: &[u8], tracks: &mut ParsedTracks) -> Result<(), Strin
             }
         }
         Some(2) => tracks.audio_languages.push(normalize_language(&language)),
-        Some(17) => tracks.subtitle_languages.push(normalize_language(&language)),
+        Some(17) => tracks
+            .subtitle_languages
+            .push(normalize_language(&language)),
         _ => {}
     }
     Ok(())
@@ -433,13 +444,15 @@ fn parse_mp4(file: &mut File) -> Result<MediaHeader, String> {
     while position < length {
         file.seek(SeekFrom::Start(position)).map_err(io_error)?;
         let mut head = [0u8; 8];
-        file.read_exact(&mut head).map_err(|_| "truncated box".to_string())?;
+        file.read_exact(&mut head)
+            .map_err(|_| "truncated box".to_string())?;
         let mut size = u64::from(u32::from_be_bytes([head[0], head[1], head[2], head[3]]));
         let kind = &head[4..8];
         let mut header = 8u64;
         if size == 1 {
             let mut large = [0u8; 8];
-            file.read_exact(&mut large).map_err(|_| "truncated box".to_string())?;
+            file.read_exact(&mut large)
+                .map_err(|_| "truncated box".to_string())?;
             size = u64::from_be_bytes(large);
             header = 16;
         } else if size == 0 {
@@ -457,7 +470,8 @@ fn parse_mp4(file: &mut File) -> Result<MediaHeader, String> {
             if payload_length > 64 * 1024 * 1024 {
                 return Err("moov box is too large".into());
             }
-            file.seek(SeekFrom::Start(position + header)).map_err(io_error)?;
+            file.seek(SeekFrom::Start(position + header))
+                .map_err(io_error)?;
             let mut payload = vec![0u8; payload_length as usize];
             file.read_exact(&mut payload).map_err(io_error)?;
             moov = Some(payload);
@@ -659,9 +673,7 @@ fn parse_stsd(
     };
     let name = std::str::from_utf8(kind).map_err(|_| "invalid sample entry")?;
     *codec = Some(codec_name(name));
-    if name != "mp4a"
-        && payload.len() >= 28
-    {
+    if name != "mp4a" && payload.len() >= 28 {
         *width = Some(u32::from(u16::from_be_bytes([payload[24], payload[25]])));
         *height = Some(u32::from(u16::from_be_bytes([payload[26], payload[27]])));
     }

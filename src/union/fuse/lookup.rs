@@ -9,7 +9,13 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 
 impl PoolFs {
-    pub(super) fn lookup_inner(&mut self, _: &Request<'_>, parent: u64, name: &OsStr, reply: ReplyEntry) {
+    pub(super) fn lookup_inner(
+        &mut self,
+        _: &Request<'_>,
+        parent: u64,
+        name: &OsStr,
+        reply: ReplyEntry,
+    ) {
         let Some(parent_path) = self.inodes.path(parent).map(PathBuf::from) else {
             return reply.error(libc::ENOENT);
         };
@@ -48,7 +54,13 @@ impl PoolFs {
         }
     }
 
-    pub(super) fn getattr_inner(&mut self, _: &Request<'_>, ino: u64, _: Option<u64>, reply: ReplyAttr) {
+    pub(super) fn getattr_inner(
+        &mut self,
+        _: &Request<'_>,
+        ino: u64,
+        _: Option<u64>,
+        reply: ReplyAttr,
+    ) {
         let Some(relative) = self.inodes.path(ino).map(PathBuf::from) else {
             return reply.error(libc::ENOENT);
         };
@@ -138,7 +150,14 @@ impl PoolFs {
         reply.ok();
     }
 
-    pub(super) fn releasedir_inner(&mut self, _: &Request<'_>, _: u64, fh: u64, _: i32, reply: ReplyEmpty) {
+    pub(super) fn releasedir_inner(
+        &mut self,
+        _: &Request<'_>,
+        _: u64,
+        fh: u64,
+        _: i32,
+        reply: ReplyEmpty,
+    ) {
         self.dirs.remove(&fh);
         reply.ok();
     }

@@ -42,11 +42,7 @@ pub(super) fn kernel_release() -> Option<String> {
     Some(release.to_string_lossy().into_owned())
 }
 
-pub(super) fn select(
-    mode: PassthroughMode,
-    release: Option<&str>,
-    capabilities: u64,
-) -> Selection {
+pub(super) fn select(mode: PassthroughMode, release: Option<&str>, capabilities: u64) -> Selection {
     if mode == PassthroughMode::Off {
         return Selection::Disabled("configured off".into());
     }

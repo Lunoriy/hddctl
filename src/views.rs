@@ -297,7 +297,9 @@ fn write_tree(tree: &Tree, root: &Path, snapshot: &Path) -> Result<()> {
             Node::Directory(_) => fs::create_dir(&location)?,
             Node::Index => symlink(snapshot, location)?,
             Node::Link(_) => {
-                let target = tree.resolve(relative).context("view link lost its target")?;
+                let target = tree
+                    .resolve(relative)
+                    .context("view link lost its target")?;
                 symlink(&target.path, &location)?;
             }
         }
@@ -327,8 +329,15 @@ pub(crate) fn selftest_links(pool: &Pool) -> Result<usize> {
     };
     let available = BTreeMap::from([(pool.drives[0].serial.clone(), ViewAvailability::Available)]);
     let manifest = tree::build(pool, &snapshot, &available, true, unix_now()?)?;
-    let links: Vec<_> = manifest.links.iter().map(|link| link.path.clone()).collect();
-    ensure!(links.len() == 4, "expected links in all four view categories");
+    let links: Vec<_> = manifest
+        .links
+        .iter()
+        .map(|link| link.path.clone())
+        .collect();
+    ensure!(
+        links.len() == 4,
+        "expected links in all four view categories"
+    );
     let index = scratch.path().join("manifest.json");
     fs::write(&index, serde_json::to_vec(&manifest)?)?;
     let output = scratch.path().join("links");
@@ -336,10 +345,21 @@ pub(crate) fn selftest_links(pool: &Pool) -> Result<usize> {
     write_tree(&Tree::from_manifest(manifest)?, &output, &index)?;
     for relative in &links {
         let path = output.join(relative);
-        ensure!(fs::read_link(&path)? == source, "unexpected target for {}", relative.display());
-        ensure!(fs::read(&path)? == bytes, "wrong contents through {}", relative.display());
+        ensure!(
+            fs::read_link(&path)? == source,
+            "unexpected target for {}",
+            relative.display()
+        );
+        ensure!(
+            fs::read(&path)? == bytes,
+            "wrong contents through {}",
+            relative.display()
+        );
     }
-    ensure!(fs::read(output.join(tree::INDEX))? == fs::read(index)?, "view index link mismatch");
+    ensure!(
+        fs::read(output.join(tree::INDEX))? == fs::read(index)?,
+        "view index link mismatch"
+    );
     Ok(links.len())
 }
 

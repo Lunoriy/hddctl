@@ -2,8 +2,8 @@ mod linux;
 
 #[cfg(feature = "fuse")]
 pub(crate) use linux::lock_apply_wait;
-pub(crate) use linux::{lock_scrub, verify_metadata, verify_node};
 pub use linux::{LinuxHost, lock_apply, lock_watch};
+pub(crate) use linux::{lock_scrub, verify_metadata, verify_node};
 
 use crate::devices::{Block, Mount};
 use crate::encryption;
@@ -621,8 +621,7 @@ pub fn merge_mount<'a>(path: &Path, mounts: &'a [Mount]) -> Result<Option<&'a Mo
             mount.root == Path::new("/")
                 && ((mount.is_mergerfs() && mount.writable)
                     || mount.filesystem == "fuse.hddctl-pool"
-                    || (mount.filesystem == "fuse"
-                        && mount.source == Path::new("hddctl-pool"))),
+                    || (mount.filesystem == "fuse" && mount.source == Path::new("hddctl-pool"))),
             "{} is occupied by a mount other than a mergerfs or hddctl pool root",
             path.display()
         );

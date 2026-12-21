@@ -202,10 +202,7 @@ impl PoolFs {
         Some(stats.f_bavail.saturating_mul(block))
     }
 
-    pub(super) fn destination_branch(
-        &self,
-        relative: &Path,
-    ) -> Result<(usize, PathBuf), i32> {
+    pub(super) fn destination_branch(&self, relative: &Path) -> Result<(usize, PathBuf), i32> {
         if let Some(mapping) = self.layout.branch_view(relative) {
             if !self.branch_available(mapping.0) || self.is_waking(mapping.0) {
                 return Err(libc::EIO);
@@ -274,10 +271,7 @@ impl PoolFs {
         }
     }
 
-    pub(super) fn find_node(
-        &self,
-        relative: &Path,
-    ) -> Result<(usize, PathBuf, CatalogNode), i32> {
+    pub(super) fn find_node(&self, relative: &Path) -> Result<(usize, PathBuf, CatalogNode), i32> {
         if relative.as_os_str().is_empty() {
             return Err(libc::EINVAL);
         }
@@ -289,10 +283,7 @@ impl PoolFs {
         }
         for branch in 0..self.layout.branches.len() {
             let serial = &self.drives[branch].serial;
-            let node = self
-                .catalog
-                .node(serial, relative)
-                .map_err(|_| libc::EIO)?;
+            let node = self.catalog.node(serial, relative).map_err(|_| libc::EIO)?;
             if let Some(node) = node {
                 return Ok((branch, relative.to_owned(), node));
             }
@@ -309,10 +300,7 @@ impl PoolFs {
             return Err(libc::ENOENT);
         }
         let serial = &self.drives[branch].serial;
-        let node = self
-            .catalog
-            .node(serial, relative)
-            .map_err(|_| libc::EIO)?;
+        let node = self.catalog.node(serial, relative).map_err(|_| libc::EIO)?;
         match node {
             Some(node) => Ok((branch, relative.to_owned(), node)),
             None => Err(libc::ENOENT),
@@ -341,12 +329,16 @@ impl PoolFs {
         {
             if relative.as_os_str().is_empty()
                 && self.layout.hide_branches
-                && self.layout.is_branch_name(&OsString::from_vec(node.name.clone()))
+                && self
+                    .layout
+                    .is_branch_name(&OsString::from_vec(node.name.clone()))
             {
                 continue;
             }
             let name = OsString::from_vec(node.name);
-            merged.entry(name).or_insert_with(|| node_file_type(node.kind));
+            merged
+                .entry(name)
+                .or_insert_with(|| node_file_type(node.kind));
         }
         Ok(())
     }

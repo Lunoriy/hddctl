@@ -248,9 +248,8 @@ fn prune_empty_ancestors(start: &Path, root: &Path) {
 }
 
 fn test_corrupt_target() -> bool {
-    env::var("HDDCTL_MIGRATE_TEST_CORRUPT_TARGET").is_ok_and(|value| {
-        value == "1" || value.eq_ignore_ascii_case("true")
-    })
+    env::var("HDDCTL_MIGRATE_TEST_CORRUPT_TARGET")
+        .is_ok_and(|value| value == "1" || value.eq_ignore_ascii_case("true"))
 }
 
 fn corrupt_file(path: &Path) -> Result<()> {
@@ -755,8 +754,7 @@ fn rollback_show(
                         source.display()
                     );
                 }
-                fs::remove_file(target)
-                    .with_context(|| format!("remove {}", target.display()))?;
+                fs::remove_file(target).with_context(|| format!("remove {}", target.display()))?;
             }
             let target_root = roots
                 .get(&step.disk)

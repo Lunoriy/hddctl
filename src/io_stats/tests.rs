@@ -118,10 +118,7 @@ fn falls_back_to_whole_disk_sector_deltas_and_bounds_history() -> Result<()> {
         sampler.tick_from(&pool, &disks, &stats);
     }
     assert_eq!(sampler.heat.history["A"].len(), HISTORY);
-    fs::write(
-        &stats,
-        "8 0 sda 1 0 1 0 1 0 1 0 0 0 0\n",
-    )?;
+    fs::write(&stats, "8 0 sda 1 0 1 0 1 0 1 0 0 0 0\n")?;
     assert_eq!(
         sampler.tick_from(&pool, &disks, &stats).history["A"].back(),
         Some(&None)
