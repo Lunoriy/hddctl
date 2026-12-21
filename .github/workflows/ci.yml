@@ -54,6 +54,7 @@ jobs:
           sudo modprobe dm_delay || true
           sudo modprobe scsi_debug || true
           [ -e /dev/fuse ] || sudo mknod /dev/fuse c 10 229 || true
+          sudo modprobe loop || true
           [ -e /dev/loop-control ] || sudo mknod /dev/loop-control c 10 237 || true
           for i in 0 1 2 3 4 5 6 7; do [ -e "/dev/loop$i" ] || sudo mknod "/dev/loop$i" b 7 "$i" || true; done
           sudo chmod 666 /dev/fuse /dev/loop-control /dev/loop* || true
@@ -189,6 +190,8 @@ jobs:
         run: cargo build --release --locked --manifest-path apps/desktop/Cargo.toml
       - name: Pack release files and SHA256SUMS
         shell: bash
+        env:
+          DESKTOP_TARGET_DIR: /tmp/hddctl-desktop-target
         run: |
           set -euo pipefail
           version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)"
