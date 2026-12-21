@@ -31,11 +31,11 @@ npx hddctl --config /etc/hddctl/pool.toml plan
 ## Packages
 
 - AUR: `hddctl` tracks tagged releases, `hddctl-git` tracks `main`.
-- GitHub releases include Linux x86_64 and aarch64 binaries, source archives, `SHA256SUMS`, and its Sigstore bundle `SHA256SUMS.sigstore.json`.
+- GitHub releases include Linux x86_64 and aarch64 CLI binaries, the x86_64 desktop binary, the desktop tarball, source archives, `SHA256SUMS`, and its Sigstore bundle `SHA256SUMS.sigstore.json`.
 
 ## Verify a release
 
-`SHA256SUMS` covers the two binaries, the `.tar.gz`, `.tar`, `.zip`, and `README.md.gz`. The release workflow signs it with cosign keyless signing through GitHub OIDC. Download `SHA256SUMS` and `SHA256SUMS.sigstore.json` from the release, then verify with cosign:
+`SHA256SUMS` covers the two CLI binaries, the desktop binary, the desktop tarball, the `.tar.gz`, `.tar`, `.zip`, and `README.md.gz`. The release workflow signs it with cosign keyless signing through GitHub OIDC. Download `SHA256SUMS` and `SHA256SUMS.sigstore.json` from the release, then verify with cosign:
 
 ```sh
 cosign verify-blob \

@@ -12,6 +12,13 @@ cargo build --release
 hddctl --config /etc/hddctl/pool.toml plan
 ```
 
+## Desktop app
+
+The native desktop app shares the pool, catalog and audit views with the CLI.
+Build it with `cargo build --release --locked --manifest-path apps/desktop/Cargo.toml` and run `hddctl-gui`.
+Configure the pool with the CLI first, or pass `--config`.
+See [desktop notes](apps/desktop/README.md) for install steps.
+
 - [Native Linux desktop](apps/desktop/README.md)
 - [Commands](docs/commands.md)
 - [Configuration](docs/config.md)

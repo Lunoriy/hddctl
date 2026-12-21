@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.8.0 - 2026-12-21
+
+### Native Linux desktop app
+
+- Add the native `hddctl-gui` app for Wayland and X11 with pool, library, audit, wake, maintenance, migration, encryption and settings pages.
+- Share pool telemetry, catalog queries and previews between the CLI and the desktop app.
+- Publish `hddctl-gui-x86_64-unknown-linux-gnu` and `hddctl-desktop-0.8.0-x86_64.tar.gz` release assets. The desktop tarball holds the binary, desktop entry, icon and install note.
+- Extend `SHA256SUMS` to eight assets and keep cosign signing unchanged.
+
 ## 0.7.0 - 2026-12-21
 
 ### AniList expected counts
