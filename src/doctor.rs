@@ -187,6 +187,25 @@ pub(crate) fn checks_with(
     let disk_list = disks.as_deref().unwrap_or(&empty_disks);
 
     for drive in &config.drives {
+        let (state, ok) = crate::encryption::describe(&config.encryption, drive, disk_list);
+        checks.push(Check::new(
+            format!(
+                "encryption {} [{}] ({}): {}",
+                drive.name,
+                drive.serial,
+                if config.encryption.enabled {
+                    "enabled"
+                } else {
+                    "off"
+                },
+                one_line(&state),
+            ),
+            if ok || !config.encryption.enabled {
+                Level::Ok
+            } else {
+                Level::Warn
+            },
+        ));
         let disk = match pool::matching_disk(drive, disk_list) {
             Ok(disk) => disk,
             Err(error) => {

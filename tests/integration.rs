@@ -100,3 +100,6 @@ mod audit;
 
 #[path = "support/migrate.rs"]
 mod migrate;
+
+#[path = "support/encryption.rs"]
+mod encryption;

@@ -26,6 +26,16 @@ pub struct Block {
     pub children: Vec<Block>,
 }
 
+impl Block {
+    pub(crate) fn descendants(&self) -> Box<dyn Iterator<Item = &Self> + '_> {
+        Box::new(std::iter::once(self).chain(self.children.iter().flat_map(Self::descendants)))
+    }
+
+    pub(crate) fn contains_number(&self, number: &str) -> bool {
+        self.descendants().any(|block| block.number == number)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Mount {
     pub id: u64,
@@ -79,16 +89,22 @@ impl Default for Linux {
 
 impl Linux {
     pub fn disks(&self) -> Result<Vec<Block>> {
-        self.inventory(false)
+        self.inventory(false, false)
     }
 
     pub(crate) fn passive_disks(&self) -> Result<Vec<Block>> {
-        self.inventory(true)
+        self.inventory(true, false)
     }
 
-    fn inventory(&self, passive: bool) -> Result<Vec<Block>> {
+    pub(crate) fn serial_disks(&self) -> Result<Vec<Block>> {
+        self.inventory(true, true)
+    }
+
+    fn inventory(&self, passive: bool, serials: bool) -> Result<Vec<Block>> {
         // Asking lsblk for any filesystem property can fall back to a blkid disk read.
-        let columns = if passive {
+        let columns = if serials {
+            "PATH,TYPE,SERIAL,MAJ:MIN,RO"
+        } else if passive {
             "PATH,TYPE,MAJ:MIN,RO"
         } else {
             "PATH,TYPE,SERIAL,UUID,LABEL,MAJ:MIN,RO"
@@ -161,8 +177,11 @@ impl Linux {
     }
 
     pub fn mounts(&self) -> Result<Vec<Mount>> {
-        let bytes = fs::read(&self.mountinfo).context("read mountinfo")?;
-        parse_mounts(&bytes)
+        read_mounts(&self.mountinfo)
+    }
+
+    pub(crate) fn kernel_mounts() -> Result<Vec<Mount>> {
+        read_mounts(Path::new("/proc/self/mountinfo"))
     }
 
     #[cfg(test)]
@@ -441,6 +460,11 @@ fn output_bytes(program: &str, output: Output) -> Result<Vec<u8>> {
         );
     }
     Ok(output.stdout)
+}
+
+fn read_mounts(path: &Path) -> Result<Vec<Mount>> {
+    let bytes = fs::read(path).context("read mountinfo")?;
+    parse_mounts(&bytes)
 }
 
 fn parse_mounts(bytes: &[u8]) -> Result<Vec<Mount>> {

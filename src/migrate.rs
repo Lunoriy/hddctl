@@ -174,9 +174,11 @@ impl RealProbe {
                     sleeping: linux.passive_spin(disk) == Spin::Standby,
                     size: linux.size_bytes(disk),
                 };
-                states.insert(disk.path.clone(), state);
-                for child in &disk.children {
-                    states.insert(child.path.clone(), state);
+                for block in disk.descendants() {
+                    states.insert(block.path.clone(), state);
+                    if let Ok(canonical) = block.path.canonicalize() {
+                        states.insert(canonical, state);
+                    }
                 }
             }
         }
@@ -186,7 +188,11 @@ impl RealProbe {
 
 impl Probe for RealProbe {
     fn disk_state(&self, device: &Path) -> DiskState {
-        self.states.get(device).copied().unwrap_or_default()
+        self.states
+            .get(device)
+            .copied()
+            .or_else(|| self.states.get(&device.canonicalize().ok()?).copied())
+            .unwrap_or_default()
     }
 
     fn space(&self, path: &Path) -> Result<Space> {

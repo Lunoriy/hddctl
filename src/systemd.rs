@@ -222,6 +222,7 @@ mod tests {
             Drive {
                 name: "d1".into(),
                 serial: "S1".into(),
+                encrypted: false,
                 uuid: None,
                 label: None,
                 mount: "/mnt/hddctl/d1".into(),
@@ -231,6 +232,7 @@ mod tests {
             Drive {
                 name: "d2".into(),
                 serial: "S2".into(),
+                encrypted: false,
                 uuid: None,
                 label: None,
                 mount: "/mnt/hddctl/disk two".into(),

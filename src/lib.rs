@@ -3,6 +3,7 @@ pub mod audit;
 pub mod catalog;
 pub mod devices;
 pub mod doctor;
+pub mod encryption;
 pub mod fans;
 pub mod health;
 pub mod intake;

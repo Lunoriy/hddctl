@@ -1,14 +1,20 @@
 mod linux;
 
-pub(crate) use linux::lock_scrub;
+#[cfg(feature = "fuse")]
+pub(crate) use linux::lock_apply_wait;
+pub(crate) use linux::{lock_scrub, verify_metadata, verify_node};
 pub use linux::{LinuxHost, lock_apply, lock_watch};
 
 use crate::devices::{Block, Mount};
+use crate::encryption;
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::fmt::{self, Display, Formatter};
 use std::fs;
+use std::io::{self, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 mod shelf;
@@ -63,7 +69,7 @@ fn default_wake_timeout_seconds() -> u32 {
     30
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Pool {
     pub merged: PathBuf,
@@ -96,6 +102,8 @@ pub struct Pool {
     #[serde(default)]
     pub fuse: FuseSettings,
     #[serde(default)]
+    pub encryption: encryption::Settings,
+    #[serde(default)]
     pub catalog_rescan_hour: Option<u8>,
     #[serde(default)]
     pub drives: Vec<Drive>,
@@ -106,6 +114,8 @@ pub struct Pool {
 pub struct Drive {
     pub name: String,
     pub serial: String,
+    #[serde(skip)]
+    pub(crate) encrypted: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uuid: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -170,6 +180,10 @@ impl Pool {
         pool.views = directory.join(pool.views);
         pool.playback_state = directory.join(pool.playback_state);
         pool.binge_cache_path = directory.join(pool.binge_cache_path);
+        pool.encryption.key_file = directory.join(pool.encryption.key_file);
+        for drive in &mut pool.drives {
+            drive.encrypted = pool.encryption.enabled;
+        }
         pool.validate()?;
         ensure!(
             pool.catalog != pool.playback_state,
@@ -247,6 +261,9 @@ impl Pool {
                 drive.name
             );
             validate_mount(&drive.mount)?;
+            if self.encryption.enabled {
+                encryption::validate_drive(drive)?;
+            }
             ensure!(
                 paths
                     .iter()
@@ -269,6 +286,30 @@ impl Pool {
             .find(|drive| drive.name == name)
             .with_context(|| format!("unknown drive {name:?}"))
     }
+}
+
+pub(crate) fn persist_config(config: &Path, original: &str, updated: &str) -> Result<()> {
+    let metadata = fs::metadata(config)?;
+    let parent = config
+        .parent()
+        .context("config must have a parent directory")?;
+    let mut file = tempfile::NamedTempFile::new_in(parent)?;
+    // SAFETY: the temporary descriptor is open and the ownership came from the config.
+    let status =
+        unsafe { libc::fchown(file.as_file().as_raw_fd(), metadata.uid(), metadata.gid()) };
+    if status != 0 {
+        return Err(io::Error::last_os_error()).context("preserve configuration ownership");
+    }
+    file.as_file().set_permissions(metadata.permissions())?;
+    file.write_all(updated.as_bytes())?;
+    file.as_file().sync_all()?;
+    ensure!(
+        fs::read_to_string(config)? == original,
+        "configuration changed"
+    );
+    file.persist(config).context("save pool.toml")?;
+    fs::File::open(parent)?.sync_all()?;
+    Ok(())
 }
 
 fn validate_mount(path: &Path) -> Result<()> {
@@ -319,6 +360,9 @@ pub enum Action {
 
 pub trait Host {
     fn disks(&self) -> Result<Vec<Block>>;
+    fn serial_disks(&self) -> Result<Vec<Block>> {
+        self.disks()
+    }
     fn mounts(&self) -> Result<Vec<Mount>>;
     fn has_holders(&self, block: &Block) -> Result<bool>;
     fn signatures(&self, block: &Block) -> Result<Vec<String>>;
@@ -328,13 +372,14 @@ pub trait Host {
 }
 
 #[derive(Debug)]
-enum State<'a> {
+enum State {
     Missing,
     Cold,
     Blocked(String),
     Mounted,
-    NeedsMount(&'a Block),
-    NeedsFormat(&'a Block),
+    Locked,
+    NeedsMount(Block),
+    NeedsFormat(Block),
 }
 
 #[derive(Debug)]
@@ -348,7 +393,15 @@ struct DrivePlan {
 }
 
 #[derive(Debug)]
+enum PlanScope {
+    Pool(HashSet<String>),
+    Drive(String),
+}
+
+#[derive(Debug)]
 pub struct Plan {
+    scope: PlanScope,
+    pending_unlocks: Vec<String>,
     drives: Vec<DrivePlan>,
     actual_merge: Option<Merge>,
     desired_merge: Merge,
@@ -358,7 +411,7 @@ pub struct Plan {
 }
 
 pub fn plan(pool: &Pool, host: &impl Host, cold: &HashSet<String>) -> Result<Plan> {
-    let disks = host.disks()?;
+    let disks = disks_for(pool, host)?;
     let mounts = host.mounts()?;
     let mut blockers = Vec::new();
     let actual_merge = if pool.fuse.enabled {
@@ -375,6 +428,7 @@ pub fn plan(pool: &Pool, host: &impl Host, cold: &HashSet<String>) -> Result<Pla
     };
 
     let mut drives = Vec::new();
+    let mut pending_unlocks = Vec::new();
     let mut actions = Vec::new();
     let mut idle_actions = Vec::new();
     let mut branches = Vec::new();
@@ -383,9 +437,10 @@ pub fn plan(pool: &Pool, host: &impl Host, cold: &HashSet<String>) -> Result<Pla
         let state = match disk {
             Ok(None) => State::Missing,
             Ok(Some(disk)) if cold.contains(&drive.serial) => {
-                match data_block(disk)
-                    .and_then(|block| data_mount(drive, disk, block, &mounts, true))
-                {
+                match data_block(drive, disk).and_then(|block| match block {
+                    Some(block) => data_mount(drive, disk, &block, &mounts, true),
+                    None => Ok(None),
+                }) {
                     Ok(None) => State::Cold,
                     Ok(Some(_)) => inspect_drive(drive, disk, &mounts, host)?,
                     Err(error) => State::Blocked(error.to_string()),
@@ -402,6 +457,7 @@ pub fn plan(pool: &Pool, host: &impl Host, cold: &HashSet<String>) -> Result<Pla
                 blockers.push(format!("{}: {message}", drive.name));
                 format!("blocked ({message})")
             }
+            State::Locked => "locked (LUKS)".into(),
             State::Mounted => "mounted".into(),
             State::NeedsMount(_) => "unmounted (ext4)".into(),
             State::NeedsFormat(_) => "unmounted (signature-free)".into(),
@@ -412,13 +468,13 @@ pub fn plan(pool: &Pool, host: &impl Host, cold: &HashSet<String>) -> Result<Pla
             branches.push(drive.mount.as_path());
             idle_actions.push(Action::Idle(disk.clone(), drive.idle_timeout));
         }
+        let is_cold = matches!(state, State::Cold);
         match state {
-            State::NeedsMount(block) => {
-                actions.push(Action::Mount(block.clone(), drive.mount.clone()))
-            }
+            State::Locked => pending_unlocks.push(drive.serial.clone()),
+            State::NeedsMount(block) => actions.push(Action::Mount(block, drive.mount.clone())),
             State::NeedsFormat(block) => {
                 actions.push(Action::Format(block.clone()));
-                actions.push(Action::Mount(block.clone(), drive.mount.clone()));
+                actions.push(Action::Mount(block, drive.mount.clone()));
             }
             _ => {}
         }
@@ -432,7 +488,7 @@ pub fn plan(pool: &Pool, host: &impl Host, cold: &HashSet<String>) -> Result<Pla
             name: drive.name.clone(),
             serial: drive.serial.clone(),
             actual,
-            cold: matches!(state, State::Cold),
+            cold: is_cold,
             desired: drive.mount.clone(),
             merged,
         });
@@ -451,6 +507,8 @@ pub fn plan(pool: &Pool, host: &impl Host, cold: &HashSet<String>) -> Result<Pla
     }
     actions.extend(idle_actions);
     Ok(Plan {
+        scope: PlanScope::Pool(cold.clone()),
+        pending_unlocks,
         drives,
         actual_merge,
         desired_merge,
@@ -479,6 +537,9 @@ fn disk_matches(drive: &Drive, disk: &Block) -> bool {
 }
 
 pub fn matching_disk<'a>(drive: &Drive, disks: &'a [Block]) -> Result<Option<&'a Block>> {
+    if drive.encrypted {
+        return encryption::serial_disk(drive, disks);
+    }
     let mut matches = disks.iter().filter(|disk| disk_matches(drive, disk));
     let first = matches.next();
     let identity = match (&drive.uuid, &drive.label) {
@@ -494,10 +555,23 @@ pub fn matching_disk<'a>(drive: &Drive, disks: &'a [Block]) -> Result<Option<&'a
     Ok(first)
 }
 
-fn data_block(disk: &Block) -> Result<&Block> {
+fn disks_for(pool: &Pool, host: &impl Host) -> Result<Vec<Block>> {
+    if pool.encryption.enabled {
+        host.serial_disks()
+    } else {
+        host.disks()
+    }
+}
+
+fn data_block(drive: &Drive, disk: &Block) -> Result<Option<Block>> {
+    if drive.encrypted {
+        return encryption::mapping(drive, disk);
+    }
     match disk.children.as_slice() {
-        [] => Ok(disk),
-        [partition] if partition.kind == "part" && partition.children.is_empty() => Ok(partition),
+        [] => Ok(Some(disk.clone())),
+        [partition] if partition.kind == "part" && partition.children.is_empty() => {
+            Ok(Some(partition.clone()))
+        }
         _ => bail!("expected a whole disk or a disk with one data partition"),
     }
 }
@@ -571,7 +645,8 @@ fn data_mount<'a>(
         );
     }
     let other = mounts.iter().find(|mount| {
-        mount.target != drive.mount && (mount.number == disk.number || mount.number == block.number)
+        mount.target != drive.mount
+            && (mount.number == block.number || disk.contains_number(&mount.number))
     });
     if let Some(other) = other {
         bail!("disk is also mounted at {}", other.target.display());
@@ -602,44 +677,58 @@ fn mounted_data_drive<'a>(
     require_writable: bool,
 ) -> Result<Option<&'a Mount>> {
     if let Some(disk) = matching_disk(drive, disks)? {
-        data_mount(drive, disk, data_block(disk)?, mounts, require_writable)
+        match data_block(drive, disk)? {
+            Some(block) => data_mount(drive, disk, &block, mounts, require_writable),
+            None => Ok(None),
+        }
     } else {
         Ok(None)
     }
 }
 
-fn inspect_drive<'a>(
-    drive: &Drive,
-    disk: &'a Block,
-    mounts: &[Mount],
-    host: &impl Host,
-) -> Result<State<'a>> {
-    let block = match data_block(disk) {
-        Ok(block) => block,
+fn inspect_drive(drive: &Drive, disk: &Block, mounts: &[Mount], host: &impl Host) -> Result<State> {
+    let block = match data_block(drive, disk) {
+        Ok(Some(block)) => block,
+        Ok(None) => {
+            if disk.ro {
+                return Ok(State::Blocked("disk is read-only".into()));
+            }
+            if encryption::luks_signatures(&host.signatures(disk)?) {
+                return Ok(State::Locked);
+            }
+            return Ok(State::Blocked(
+                "expected LUKS2; run encryption setup first".into(),
+            ));
+        }
         Err(error) => return Ok(State::Blocked(error.to_string())),
     };
     if disk.ro || block.ro {
         return Ok(State::Blocked("disk is read-only".into()));
     }
-    if host.has_holders(disk)? || (block != disk && host.has_holders(block)?) {
+    if (!drive.encrypted && host.has_holders(disk)?)
+        || (block != *disk && host.has_holders(&block)?)
+    {
         return Ok(State::Blocked(
             "disk is in use by another block device".into(),
         ));
     }
-    match data_mount(drive, disk, block, mounts, true) {
+    match data_mount(drive, disk, &block, mounts, true) {
         Ok(Some(_)) => return Ok(State::Mounted),
         Ok(None) => {}
         Err(error) => return Ok(State::Blocked(error.to_string())),
     }
 
-    let signatures = host.signatures(block)?;
+    let signatures = host.signatures(&block)?;
     match signatures.as_slice() {
         [kind] if kind == "ext4" => Ok(State::NeedsMount(block)),
-        [] if block == disk && drive.prepare => Ok(State::NeedsFormat(block)),
-        [] if block == disk => Ok(State::Blocked(
+        [] if (block == *disk || drive.encrypted) && drive.prepare => Ok(State::NeedsFormat(block)),
+        [] if block == *disk || drive.encrypted => Ok(State::Blocked(
             "signature-free disk requires prepare = true".into(),
         )),
         [] => Ok(State::Blocked("partition has no ext4 signature".into())),
+        _ if encryption::luks_signatures(&signatures) => Ok(State::Blocked(
+            "LUKS disk requires encryption.enabled; run encryption on".into(),
+        )),
         _ => Ok(State::Blocked(format!(
             "unsupported signatures: {}",
             signatures.join(", ")
@@ -668,13 +757,32 @@ impl Plan {
     }
 
     pub(crate) fn apply_checked<H: Host>(
-        self,
+        mut self,
         pool: &Pool,
         host: &mut H,
         confirmations: &[String],
         mut check: impl FnMut(&H, &Action) -> Result<()>,
     ) -> Result<()> {
-        ensure!(self.blockers.is_empty(), "plan is blocked");
+        self.check_blockers()?;
+        if !self.pending_unlocks.is_empty() {
+            for serial in &self.pending_unlocks {
+                let drive = pool
+                    .drives
+                    .iter()
+                    .find(|drive| drive.serial == *serial)
+                    .context("planned disk is no longer configured")?;
+                encryption::open(&pool.encryption, drive)?;
+            }
+            self = match &self.scope {
+                PlanScope::Pool(cold) => plan(pool, host, cold)?,
+                PlanScope::Drive(name) => plan_wake(pool, host, pool.drive(name)?)?.0,
+            };
+            self.check_blockers()?;
+            ensure!(
+                self.pending_unlocks.is_empty(),
+                "a mapping disappeared during apply"
+            );
+        }
         let mut required = HashSet::new();
         for action in &self.actions {
             if let Action::Format(block) = action {
@@ -709,8 +817,12 @@ impl Plan {
                         pool.drives.iter().find(|drive| drive.mount == *target)
                     } else {
                         let mut matches = pool.drives.iter().filter(|drive| {
-                            matching_disk(drive, std::slice::from_ref(expected))
-                                .is_ok_and(|found| found.is_some())
+                            if drive.encrypted {
+                                expected.serial.as_deref() == Some(drive.serial.as_str())
+                            } else {
+                                matching_disk(drive, std::slice::from_ref(expected))
+                                    .is_ok_and(|found| found.is_some())
+                            }
                         });
                         let first = matches.next();
                         ensure!(
@@ -720,13 +832,16 @@ impl Plan {
                         first
                     }
                     .context("planned disk is no longer configured")?;
-                    let disks = host.disks()?;
+                    let disks = disks_for(pool, host)?;
                     let disk = matching_disk(drive, &disks)?.context("disk disappeared")?;
                     let mounts = host.mounts()?;
                     let state = inspect_drive(drive, disk, &mounts, host)?;
                     let unchanged = match (action, state) {
                         (Action::Format(_), State::NeedsFormat(block))
-                        | (Action::Mount(..), State::NeedsMount(block)) => block == expected,
+                        | (Action::Mount(..), State::NeedsMount(block)) => block == *expected,
+                        (Action::Idle(..), State::Mounted) if drive.encrypted => {
+                            disk.path == expected.path && disk.number == expected.number
+                        }
                         (Action::Idle(..), State::Mounted) => disk == expected,
                         _ => false,
                     };
@@ -738,7 +853,7 @@ impl Plan {
                 }
                 Action::Unmount(_) => bail!("unexpected unmount in apply plan"),
                 Action::CreateMerge(..) | Action::UpdateMerge(..) | Action::RemoveMerge(..) => {
-                    let disks = host.disks()?;
+                    let disks = disks_for(pool, host)?;
                     let mounts = host.mounts()?;
                     let mut paths = Vec::new();
                     for drive in &pool.drives {
@@ -762,6 +877,15 @@ impl Plan {
             check(host, action)?;
             host.run(action).with_context(|| action.to_string())?;
         }
+        Ok(())
+    }
+
+    fn check_blockers(&self) -> Result<()> {
+        ensure!(
+            self.blockers.is_empty(),
+            "plan is blocked: {}",
+            self.blockers.join("; ")
+        );
         Ok(())
     }
 }
@@ -798,6 +922,13 @@ impl Display for Plan {
         )?;
         for blocker in &self.blockers {
             writeln!(f, "Blocked: {blocker}")?;
+        }
+        for serial in &self.pending_unlocks {
+            let name = encryption::mapper_name(serial).map_err(|_| fmt::Error)?;
+            writeln!(
+                f,
+                "  unlock /dev/mapper/{name} before inspecting its filesystem"
+            )?;
         }
         for action in &self.actions {
             writeln!(f, "  {action}")?;

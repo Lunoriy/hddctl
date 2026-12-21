@@ -7,9 +7,7 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::ffi::OsStr;
 use std::fs;
-use std::io::{self, Write};
-use std::os::fd::AsRawFd;
-use std::os::unix::fs::MetadataExt;
+use std::io;
 use std::path::{Path, PathBuf};
 
 const REQUEST_TTL: i64 = 24 * 60 * 60;
@@ -251,6 +249,10 @@ fn confirm_pending(
     let index = if let Some(index) = pool.drives.iter().position(|drive| drive.serial == serial) {
         index
     } else {
+        ensure!(
+            !pool.encryption.enabled,
+            "add this serial to pool.toml and run encryption setup before mounting it"
+        );
         // Confirming intake never enables formatting in the persistent configuration.
         let drive = assign_drive(&pool, serial);
         pool.drives.push(drive.clone());
@@ -301,6 +303,7 @@ fn assign_drive(pool: &Pool, serial: &str) -> Drive {
         name,
         mount,
         serial: serial.into(),
+        encrypted: false,
         uuid: None,
         label: None,
         prepare: false,
@@ -333,27 +336,7 @@ fn persist_drive(config: &Path, original: &str, drive: &Drive) -> Result<()> {
         Some(Item::Value(Value::Array(drives))) => drives.push(table.into_inline_table()),
         _ => anyhow::bail!("drives is not an array in pool.toml"),
     }
-    let metadata = fs::metadata(config)?;
-    let parent = config
-        .parent()
-        .context("intake configuration must have a parent directory")?;
-    let mut file = tempfile::NamedTempFile::new_in(parent)?;
-    // SAFETY: the temporary file descriptor is open and the owner IDs came from stat.
-    let status =
-        unsafe { libc::fchown(file.as_file().as_raw_fd(), metadata.uid(), metadata.gid()) };
-    if status != 0 {
-        return Err(io::Error::last_os_error()).context("preserve configuration ownership");
-    }
-    file.as_file().set_permissions(metadata.permissions())?;
-    write!(file, "{document}")?;
-    file.as_file().sync_all()?;
-    ensure!(
-        fs::read_to_string(config)? == original,
-        "configuration changed during intake"
-    );
-    file.persist(config)
-        .context("save intake drive in pool.toml")?;
-    Ok(())
+    crate::pool::persist_config(config, original, &document.to_string())
 }
 
 fn require_root() -> Result<()> {

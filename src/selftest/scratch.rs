@@ -123,6 +123,7 @@ impl Scratch {
             pool.drives.push(Drive {
                 name: name.replace('-', "_"),
                 serial: uuid.clone(),
+                encrypted: false,
                 uuid: Some(uuid),
                 label: None,
                 mount: branch.target.clone(),
