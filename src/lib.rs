@@ -7,6 +7,7 @@ pub mod fans;
 pub mod health;
 pub mod intake;
 pub mod integrity;
+pub mod migrate;
 mod io_stats;
 pub mod names;
 mod ntfy;
