@@ -107,7 +107,7 @@ fn create_ext4_loop(root: &Path, label: &str) -> Result<(LoopDevice, String)> {
             .arg("64M")
             .arg(&backing),
     )?;
-    let shon = command_ok(
+    let shown = command_ok(
         Command::new("losetup")
             .arg("--find")
             .arg("--show")
@@ -123,7 +123,7 @@ fn create_ext4_loop(root: &Path, label: &str) -> Result<(LoopDevice, String)> {
     command_ok(
         Command::new("mkfs.ext4")
             .args(["-q", "-F", "-L", label])
-            .arg(& path),
+            .arg(&path),
     )?;
     let shown = command_ok(
         Command::new("lsblk")
