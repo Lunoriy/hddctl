@@ -115,25 +115,50 @@ impl Layout {
     }
 
     pub fn choose_new(&self, mut free: impl FnMut(usize) -> Option<u64>) -> Option<usize> {
-        match self.allocation {
-            Allocation::MostFree => {
-                let mut best: Option<(usize, u64)> = None;
-                for (branch, _) in self.branches.iter().enumerate() {
-                    let Some(space) = free(branch) else {
-                        continue;
-                    };
-                    if best.is_none_or(|(_, current)| space > current) {
-                        best = Some((branch, space));
-                    }
-                }
-                best.map(|(branch, _)| branch)
+        let mut best: Option<(usize, u64)> = None;
+        for (branch, _) in self.branches.iter().enumerate() {
+            let Some(space) = free(branch) else {
+                continue;
+            };
+            if best.is_none_or(|(_, current)| space > current) {
+                best = Some((branch, space));
             }
+        }
+        best.map(|(branch, _)| branch)
+    }
+
+    #[cfg(any(feature = "fuse", test))]
+    fn choose_destination(
+        &self,
+        pinned: Option<usize>,
+        mut free: impl FnMut(usize) -> Option<u64>,
+    ) -> Result<usize, i32> {
+        let Some(branch) = pinned else {
+            return self.choose_new(free).ok_or(libc::EIO);
+        };
+        match free(branch) {
+            Some(0) => Err(libc::ENOSPC),
+            Some(_) => Ok(branch),
+            None => Err(libc::EIO),
         }
     }
 
     pub fn branch_path(&self, branch: usize, relative: &Path) -> PathBuf {
         self.branches[branch].root.join(relative)
     }
+}
+
+#[cfg(any(feature = "fuse", test))]
+fn show_root(path: &Path) -> Option<PathBuf> {
+    let mut components = path.components();
+    let (Component::Normal(category), Component::Normal(show)) =
+        (components.next()?, components.next()?)
+    else {
+        return None;
+    };
+    components
+        .all(|part| matches!(part, Component::Normal(_)))
+        .then(|| Path::new(category).join(show))
 }
 
 pub fn child(parent: &Path, name: &OsStr) -> Option<PathBuf> {
@@ -202,11 +227,55 @@ mod tests {
     }
 
     #[test]
+    fn pinned_allocation_checks_only_the_show_drive() {
+        let layout = layout(true);
+        assert_eq!(
+            layout.choose_destination(Some(0), |branch| [1, 500][branch].into()),
+            Ok(0)
+        );
+        assert_eq!(
+            layout.choose_destination(Some(0), |branch| [0, 500][branch].into()),
+            Err(libc::ENOSPC)
+        );
+        assert_eq!(
+            layout.choose_destination(Some(0), |branch| (branch == 1).then_some(500)),
+            Err(libc::EIO)
+        );
+    }
+
+    #[test]
+    fn show_root_uses_the_first_two_relative_components() {
+        for path in [
+            "anime/Frieren",
+            "anime/Frieren/episode.mkv",
+            "anime/Frieren/Season 2/episode.mkv",
+        ] {
+            assert_eq!(
+                show_root(Path::new(path)),
+                Some(PathBuf::from("anime/Frieren"))
+            );
+        }
+        for path in [
+            "",
+            "anime",
+            "/anime/Frieren",
+            "../Frieren",
+            "anime/Frieren/../other",
+        ] {
+            assert_eq!(show_root(Path::new(path)), None);
+        }
+        assert_eq!(
+            Path::new("anime/loose.mkv").parent().and_then(show_root),
+            None
+        );
+    }
+
+    #[test]
     fn mapping_finds_existing_files_and_hides_branch_folders() {
         let hidden = layout(true);
         let path = Path::new("anime/episode.mkv");
         let mapping = hidden
-            .map_existing(path, |branch, path| branch == 1 && path == path)
+            .map_existing(path, |branch, candidate| branch == 1 && candidate == path)
             .unwrap();
         assert_eq!(mapping.branch, 1);
         assert_eq!(mapping.relative, path);
@@ -254,9 +323,11 @@ mod tests {
             merged = "/pool"
             [fuse]
             enabled = true
-            allocation = "most-free"
+            allocation = "show"
             read_only = true
             hide_branches = false
+            wake_on_open = true
+            wake_timeout_seconds = 12
             [[drives]]
             name = "disk-one"
             serial = "S1"
@@ -269,6 +340,9 @@ mod tests {
         )?;
         let pool = Pool::load(&config)?;
         let layout = Layout::from_pool(&pool)?;
+        assert_eq!(layout.allocation, Allocation::Show);
+        assert!(pool.fuse.wake_on_open);
+        assert_eq!(pool.fuse.wake_timeout_seconds, 12);
         assert!(layout.read_only);
         assert!(!layout.hide_branches);
         assert_eq!(

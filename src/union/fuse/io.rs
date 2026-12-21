@@ -1,9 +1,13 @@
-use super::support::io_error;
-use super::{FileHandle, PoolFs};
-use std::fs::{File, OpenOptions};
+use super::support::{branch_available, io_error, metadata_kind};
+use super::{Files, PoolFs};
+use fuser::FileType;
+use std::fs::{File, Metadata, OpenOptions};
 use std::io;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::thread;
 
 pub(super) fn access_modes(flags: i32) -> io::Result<(bool, bool)> {
     match flags & libc::O_ACCMODE {
@@ -15,42 +19,102 @@ pub(super) fn access_modes(flags: i32) -> io::Result<(bool, bool)> {
 }
 
 impl PoolFs {
-    pub(super) fn open_branch_file(
-        &self,
-        branch: usize,
+    pub(super) fn open_metadata(
+        &mut self,
         relative: &Path,
         flags: i32,
-    ) -> Result<File, i32> {
-        if !self.branch_available(branch) {
-            return Err(libc::EIO);
+    ) -> Result<(usize, PathBuf, Metadata), i32> {
+        if self.layout.read_only
+            && (flags & libc::O_ACCMODE != libc::O_RDONLY || flags & libc::O_TRUNC != 0)
+        {
+            return Err(libc::EROFS);
         }
-        let (read, write) = access_modes(flags).map_err(|error| io_error(&error))?;
-        let mut options = OpenOptions::new();
-        options.read(read).write(write);
-        if flags & libc::O_TRUNC != 0 {
-            options.truncate(true);
+        if self.is_virtual_dir(relative) {
+            return Err(libc::EISDIR);
         }
-        if flags & libc::O_APPEND != 0 {
-            options.append(true);
+        let found = self.find_metadata(relative)?;
+        if found.2.is_dir() {
+            return Err(libc::EISDIR);
         }
-        if flags & libc::O_NOFOLLOW != 0 {
-            options.custom_flags(libc::O_NOFOLLOW);
+        if metadata_kind(&found.2) == FileType::Symlink {
+            return Err(libc::ELOOP);
         }
-        let path = self.layout.branch_path(branch, relative);
-        options.open(path).map_err(|error| {
-            if error.kind() == io::ErrorKind::NotFound || !self.branch_available(branch) {
-                libc::EIO
-            } else {
-                io_error(&error)
-            }
-        })
+        Ok(found)
     }
 
-    pub(super) fn open_handle(&mut self, file: File) -> u64 {
+    pub(super) fn dispatch_open(
+        &mut self,
+        branch: usize,
+        relative: PathBuf,
+        flags: i32,
+        complete: impl FnOnce(Result<File, i32>) + Send + 'static,
+    ) {
+        let (read, write) = match access_modes(flags) {
+            Ok(modes) => modes,
+            Err(error) => return complete(Err(io_error(&error))),
+        };
+        let wake = match self.wake_attempt(branch) {
+            Ok(wake) => wake,
+            Err(error) => {
+                eprintln!(
+                    "hddctl pool: could not start wake for {}: {error}",
+                    self.layout.branches[branch].name
+                );
+                return complete(Err(libc::EIO));
+            }
+        };
+        let drive = self.layout.branches[branch].clone();
+        let linux = self.linux.clone();
+        let was_mounted = self.branches[branch].was_mounted;
+        let open = move || {
+            let available = || branch_available(&linux, &drive.root, was_mounted);
+            if !available() {
+                return Err(libc::EIO);
+            }
+            let mut options = OpenOptions::new();
+            options.read(read).write(write);
+            options.truncate(flags & libc::O_TRUNC != 0);
+            options.append(flags & libc::O_APPEND != 0);
+            if flags & libc::O_NOFOLLOW != 0 {
+                options.custom_flags(libc::O_NOFOLLOW);
+            }
+            options.open(drive.root.join(relative)).map_err(|error| {
+                if error.kind() == io::ErrorKind::NotFound || !available() {
+                    libc::EIO
+                } else {
+                    io_error(&error)
+                }
+            })
+        };
+        if let Some(wake) = wake {
+            let name = self.layout.branches[branch].name.clone();
+            // The FUSE request loop can continue serving lookups and opens on other drives.
+            if let Err(error) = thread::Builder::new()
+                .name("hddctl-open".into())
+                .spawn(move || match wake.wait() {
+                    Ok(()) => complete(open()),
+                    Err(message) => {
+                        eprintln!("hddctl pool: could not wake {name} for open: {message}");
+                        complete(Err(libc::EIO));
+                    }
+                })
+            {
+                eprintln!("hddctl pool: could not start background open: {error}");
+                // The dropped FUSE reply completes the request with EIO.
+            }
+        } else {
+            complete(open());
+        }
+    }
+
+    pub(super) fn reserve_file_handle(&mut self) -> (u64, Files) {
         let handle = self.next_handle;
         self.next_handle += 1;
-        self.files.insert(handle, FileHandle { file });
-        handle
+        (handle, Arc::clone(&self.files))
+    }
+
+    pub(super) fn file(&self, handle: u64) -> Option<Arc<File>> {
+        self.files.lock().unwrap().get(&handle).cloned()
     }
 
     pub(super) fn check_parent_directory(&mut self, relative: &Path) -> Result<(), i32> {

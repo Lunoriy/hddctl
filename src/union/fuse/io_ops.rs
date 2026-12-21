@@ -4,8 +4,8 @@ use super::support::*;
 use super::{PoolFs, TTL};
 use crate::union::child;
 use fuser::{
-    FileType, ReplyAttr, ReplyCreate, ReplyData, ReplyEmpty, ReplyEntry, ReplyOpen, ReplyStatfs,
-    ReplyWrite, Request, TimeOrNow,
+    ReplyAttr, ReplyCreate, ReplyData, ReplyEmpty, ReplyEntry, ReplyOpen, ReplyStatfs, ReplyWrite,
+    Request, TimeOrNow,
 };
 use std::ffi::{CString, OsStr};
 use std::fs::{self, OpenOptions, Permissions};
@@ -14,6 +14,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::symlink;
 use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::SystemTime;
 
 const DIRECT_IO: u32 = fuser::consts::FOPEN_DIRECT_IO;
@@ -23,30 +24,18 @@ impl PoolFs {
         let Some(relative) = self.inodes.path(ino).map(PathBuf::from) else {
             return reply.error(libc::ENOENT);
         };
-        if self.layout.read_only
-            && (flags & libc::O_ACCMODE != libc::O_RDONLY || flags & libc::O_TRUNC != 0)
-        {
-            return reply.error(libc::EROFS);
-        }
-        if relative.as_os_str().is_empty() || self.is_virtual_dir(&relative) {
-            return reply.error(libc::EISDIR);
-        }
-        let (branch, mapped, metadata) = match self.find_metadata(&relative) {
+        let (branch, mapped, _) = match self.open_metadata(&relative, flags) {
             Ok(found) => found,
             Err(code) => return reply.error(code),
         };
-        if metadata.is_dir() {
-            return reply.error(libc::EISDIR);
-        }
-        if metadata_kind(&metadata) == FileType::Symlink {
-            return reply.error(libc::ELOOP);
-        }
-        let file = match self.open_branch_file(branch, &mapped, flags) {
-            Ok(file) => file,
-            Err(code) => return reply.error(code),
-        };
-        let handle = self.open_handle(file);
-        reply.opened(handle, DIRECT_IO);
+        let (handle, files) = self.reserve_file_handle();
+        self.dispatch_open(branch, mapped, flags, move |result| match result {
+            Ok(file) => {
+                files.lock().unwrap().insert(handle, Arc::new(file));
+                reply.opened(handle, DIRECT_IO);
+            }
+            Err(code) => reply.error(code),
+        });
     }
 
     pub(super) fn read_inner(
@@ -63,16 +52,13 @@ impl PoolFs {
         let Ok(offset) = u64::try_from(offset) else {
             return reply.error(libc::EINVAL);
         };
-        let Some(handle) = self.files.get(&fh) else {
+        let Some(file) = self.file(fh) else {
             return reply.error(libc::EBADF);
         };
         let mut buffer = vec![0u8; size as usize];
         let mut filled = 0;
         while filled < buffer.len() {
-            match handle
-                .file
-                .read_at(&mut buffer[filled..], offset + filled as u64)
-            {
+            match file.read_at(&mut buffer[filled..], offset + filled as u64) {
                 Ok(0) => break,
                 Ok(read) => filled += read,
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
@@ -101,15 +87,12 @@ impl PoolFs {
         let Ok(offset) = u64::try_from(offset) else {
             return reply.error(libc::EINVAL);
         };
-        let Some(handle) = self.files.get(&fh) else {
+        let Some(file) = self.file(fh) else {
             return reply.error(libc::EBADF);
         };
         let mut written = 0;
         while written < data.len() {
-            match handle
-                .file
-                .write_at(&data[written..], offset + written as u64)
-            {
+            match file.write_at(&data[written..], offset + written as u64) {
                 Ok(0) => break,
                 Ok(count) => written += count,
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
@@ -125,21 +108,35 @@ impl PoolFs {
         reply.written(written as u32);
     }
 
-    pub(super) fn flush_inner(&mut self, _: &Request<'_>, _: u64, fh: u64, _: u64, reply: ReplyEmpty) {
-        if let Some(handle) = self.files.get(&fh) {
-            let _ = handle.file.sync_data();
+    pub(super) fn flush_inner(
+        &mut self,
+        _: &Request<'_>,
+        _: u64,
+        fh: u64,
+        _: u64,
+        reply: ReplyEmpty,
+    ) {
+        if let Some(file) = self.file(fh) {
+            let _ = file.sync_data();
         }
         reply.ok();
     }
 
-    pub(super) fn fsync_inner(&mut self, _: &Request<'_>, _: u64, fh: u64, datasync: bool, reply: ReplyEmpty) {
-        let Some(handle) = self.files.get(&fh) else {
+    pub(super) fn fsync_inner(
+        &mut self,
+        _: &Request<'_>,
+        _: u64,
+        fh: u64,
+        datasync: bool,
+        reply: ReplyEmpty,
+    ) {
+        let Some(file) = self.file(fh) else {
             return reply.error(libc::EBADF);
         };
         let result = if datasync {
-            handle.file.sync_data()
+            file.sync_data()
         } else {
-            handle.file.sync_all()
+            file.sync_all()
         };
         match result {
             Ok(()) => reply.ok(),
@@ -157,7 +154,7 @@ impl PoolFs {
         _: bool,
         reply: ReplyEmpty,
     ) {
-        self.files.remove(&fh);
+        self.files.lock().unwrap().remove(&fh);
         reply.ok();
     }
 
@@ -195,19 +192,26 @@ impl PoolFs {
             if metadata.is_dir() {
                 return reply.error(libc::EISDIR);
             }
-            let file = match self.open_branch_file(branch, &mapped, flags & !libc::O_CREAT) {
-                Ok(file) => file,
-                Err(code) => return reply.error(code),
-            };
-            let metadata = match file.metadata() {
-                Ok(metadata) => metadata,
-                Err(error) => return reply.error(io_error(&error)),
-            };
-            self.invalidate(branch);
-            let handle = self.open_handle(file);
             let ino = self.inodes.id(&relative);
-            let attr = self.metadata_attr(&metadata, ino);
-            reply.created(&TTL, &attr, 0, handle, DIRECT_IO);
+            let (handle, files) = self.reserve_file_handle();
+            self.dispatch_open(branch, mapped, flags & !libc::O_CREAT, move |result| {
+                let file = match result {
+                    Ok(file) => file,
+                    Err(code) => return reply.error(code),
+                };
+                let metadata = match file.metadata() {
+                    Ok(metadata) => metadata,
+                    Err(error) => return reply.error(io_error(&error)),
+                };
+                files.lock().unwrap().insert(handle, Arc::new(file));
+                reply.created(
+                    &TTL,
+                    &Self::metadata_attr(&metadata, ino),
+                    0,
+                    handle,
+                    DIRECT_IO,
+                );
+            });
             return;
         }
         if let Err(code) = self.check_parent_directory(&relative) {
@@ -218,7 +222,7 @@ impl PoolFs {
             Err(code) => return reply.error(code),
         };
         if let Err(code) = self.ensure_parent_dirs(branch, &mapped) {
-            return reply.error(code);
+            return reply.error(self.placement_error(branch, &relative, code));
         }
         let (read, write) = match access_modes(flags) {
             Ok(modes) => modes,
@@ -233,16 +237,19 @@ impl PoolFs {
             .mode((mode & 0o7777) & !umask);
         let file = match options.open(&path) {
             Ok(file) => file,
-            Err(error) => return reply.error(io_error(&error)),
+            Err(error) => {
+                return reply.error(self.placement_error(branch, &relative, io_error(&error)));
+            }
         };
-        self.invalidate(branch);
         let metadata = match file.metadata() {
             Ok(metadata) => metadata,
             Err(error) => return reply.error(io_error(&error)),
         };
-        let handle = self.open_handle(file);
+        self.cache_entry(branch, &mapped, Some(metadata.clone()));
+        let (handle, files) = self.reserve_file_handle();
+        files.lock().unwrap().insert(handle, Arc::new(file));
         let ino = self.inodes.id(&relative);
-        let attr = self.metadata_attr(&metadata, ino);
+        let attr = Self::metadata_attr(&metadata, ino);
         reply.created(&TTL, &attr, 0, handle, DIRECT_IO);
     }
 
@@ -290,8 +297,8 @@ impl PoolFs {
             if metadata.is_dir() {
                 return reply.error(libc::EISDIR);
             }
-            let result = if let Some(handle) = fh.and_then(|fh| self.files.get(&fh)) {
-                handle.file.set_len(size)
+            let result = if let Some(file) = fh.and_then(|fh| self.file(fh)) {
+                file.set_len(size)
             } else {
                 OpenOptions::new()
                     .write(true)
@@ -321,12 +328,12 @@ impl PoolFs {
                 return reply.error(io_error(&io::Error::last_os_error()));
             }
         }
-        self.invalidate(branch);
         let metadata = match fs::symlink_metadata(&path) {
             Ok(metadata) => metadata,
             Err(error) => return reply.error(io_error(&error)),
         };
-        let attr = self.metadata_attr(&metadata, ino);
+        self.cache_entry(branch, &mapped, Some(metadata.clone()));
+        let attr = Self::metadata_attr(&metadata, ino);
         reply.attr(&TTL, &attr);
     }
 
@@ -364,22 +371,23 @@ impl PoolFs {
             Err(code) => return reply.error(code),
         };
         if let Err(code) = self.ensure_parent_dirs(branch, &mapped) {
-            return reply.error(code);
+            return reply.error(self.placement_error(branch, &relative, code));
         }
         let path = self.layout.branch_path(branch, &mapped);
         if let Err(error) = fs::DirBuilder::new()
             .mode((mode & 0o7777) & !umask)
             .create(&path)
         {
-            return reply.error(io_error(&error));
+            return reply.error(self.placement_error(branch, &relative, io_error(&error)));
         }
-        self.invalidate(branch);
         let metadata = match fs::metadata(&path) {
             Ok(metadata) => metadata,
             Err(error) => return reply.error(io_error(&error)),
         };
+        self.cache_entry(branch, &mapped, Some(metadata.clone()));
+        self.log_show_placement(branch, &relative);
         let ino = self.inodes.id(&relative);
-        let attr = self.metadata_attr(&metadata, ino);
+        let attr = Self::metadata_attr(&metadata, ino);
         reply.entry(&TTL, &attr, 0);
     }
 
@@ -406,19 +414,21 @@ impl PoolFs {
             Err(code) => return reply.error(code),
         };
         if let Err(code) = self.ensure_parent_dirs(branch, &mapped) {
-            return reply.error(code);
+            return reply.error(self.placement_error(branch, &relative, code));
         }
         let path = self.layout.branch_path(branch, &mapped);
         if let Err(error) = symlink(target, &path) {
-            return reply.error(io_error(&error));
+            return reply.error(self.placement_error(branch, &relative, io_error(&error)));
         }
-        self.invalidate(branch);
         let metadata = match fs::symlink_metadata(&path) {
             Ok(metadata) => metadata,
             Err(error) => return reply.error(io_error(&error)),
         };
+        self.cache_entry(branch, &mapped, Some(metadata.clone()));
+        self.log_show_placement(branch, &relative);
         let ino = self.inodes.id(&relative);
-        reply.entry(&TTL, &self.metadata_attr(&metadata, ino), 0);
+        let attr = Self::metadata_attr(&metadata, ino);
+        reply.entry(&TTL, &attr, 0);
     }
 
     pub(super) fn unlink_inner(&mut self, _: &Request<'_>, parent: u64, name: &OsStr, reply: ReplyEmpty) {
@@ -445,7 +455,7 @@ impl PoolFs {
         if let Err(error) = fs::remove_file(&path) {
             return reply.error(io_error(&error));
         }
-        self.invalidate(branch);
+        self.cache_entry(branch, &mapped, None);
         reply.ok();
     }
 
@@ -473,7 +483,7 @@ impl PoolFs {
         if let Err(error) = fs::remove_dir(&path) {
             return reply.error(io_error(&error));
         }
-        self.invalidate(branch);
+        self.cache_entry(branch, &mapped, None);
         reply.ok();
     }
 
@@ -505,23 +515,34 @@ impl PoolFs {
         if self.layout.hidden_root_name(&destination) {
             return reply.error(libc::EACCES);
         }
-        let (branch, mapped, _) = match self.find_metadata(&source) {
+        let (branch, mapped, metadata) = match self.find_metadata(&source) {
             Ok(found) => found,
             Err(code) => return reply.error(code),
         };
         if !self.branch_available(branch) {
             return reply.error(libc::EIO);
         }
-        let destination_relative = if let Some((destination_branch, rest)) =
-            self.layout.branch_view(&destination)
-        {
-            if destination_branch != branch {
-                return reply.error(libc::EXDEV);
-            }
-            rest
-        } else {
-            destination.clone()
-        };
+        let destination_relative =
+            if let Some((destination_branch, rest)) = self.layout.branch_view(&destination) {
+                if destination_branch != branch {
+                    return reply.error(libc::EXDEV);
+                }
+                rest
+            } else {
+                match self.pinned_parent(&destination) {
+                    Ok(Some(pinned)) if pinned != branch => return reply.error(libc::EXDEV),
+                    Ok(_) => {}
+                    Err(code) => return reply.error(code),
+                }
+                if metadata.is_dir() && self.is_show_root(&destination) {
+                    match self.find_metadata(&destination) {
+                        Ok((existing, _, _)) if existing != branch => return reply.error(libc::EXDEV),
+                        Ok(_) | Err(libc::ENOENT) => {}
+                        Err(code) => return reply.error(code),
+                    }
+                }
+                destination.clone()
+            };
         if let Err(code) = self.ensure_parent_dirs(branch, &destination_relative) {
             return reply.error(code);
         }
@@ -530,7 +551,13 @@ impl PoolFs {
         if let Err(error) = fs::rename(&from, &to) {
             return reply.error(io_error(&error));
         }
-        self.invalidate(branch);
+        self.cache_entry(branch, &mapped, None);
+        self.cache_entry(branch, &destination_relative, None);
+        let is_directory = metadata.is_dir();
+        self.cache_entry(branch, &destination_relative, Some(metadata));
+        if is_directory {
+            self.log_show_placement(branch, &destination);
+        }
         reply.ok();
     }
 
@@ -538,7 +565,7 @@ impl PoolFs {
         let mut blocks = 0u64;
         let mut free = 0u64;
         for branch in 0..self.layout.branches.len() {
-            if !self.branch_available(branch) {
+            if self.is_waking(branch) || !self.branch_available(branch) {
                 continue;
             }
             let root = &self.layout.branches[branch].root;
