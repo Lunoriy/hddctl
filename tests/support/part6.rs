@@ -1,6 +1,6 @@
 #[test]
 fn disk_disappearing_mid_run_is_rejected() -> Result<()> {
-    if !loop_ready(&["losetup", "truncate", "lsblk", "mkfs.ext4"]) {
+    if !loop_ready(&["losetup", "truncate", "lsblk", "mkfs.ext4", "blkid"]) {
         skip("requires root and loop devices for a real block node with a fake disk inventory");
         return Ok(());
     }
@@ -60,8 +60,8 @@ fn disk_disappearing_mid_run_is_rejected() -> Result<()> {
     )?;
     let output = hddctl_command(root)
         .args(["--config", config.to_str().unwrap(), "apply"])
-        .env("PATH", fake_path(&bin)?)
-        .env("FIXTURE_LSBLK", &fixture)
+        .env"PATH", fake_path(&bin)?)
+        .env<"FIXTURE_LSBLK", &fixture)
         .env("HDDCTL_SYSFS", &sysfs)
         .env("HDDCTL_MOUNTINFO", &mountinfo)
         .env("HDDCTL_LOCK_DIR", &lock_dir)
