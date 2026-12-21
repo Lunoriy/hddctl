@@ -5,6 +5,7 @@ fn views_fuse_mount_is_read_only_and_serves_links_from_a_loop_mount() -> Result<
         "losetup",
         "truncate",
         "mkfs.ext4",
+        "blkid",
         "lsblk",
         "wipefs",
         "mount",
@@ -48,6 +49,7 @@ fn views_fuse_mount_is_read_only_and_serves_links_from_a_loop_mount() -> Result<
         tool: &fuse_tool,
         views: &views,
         child: Some(child),
+        mounted: true,
     };
 
     let expected = [
@@ -71,6 +73,7 @@ fn views_fuse_mount_is_read_only_and_serves_links_from_a_loop_mount() -> Result<
             let child = cleanup.child.take().unwrap();
             let _ = child.wait_with_output();
             if stderr.contains("--features fuse") {
+                cleanup.mounted = false;
                 skip("hddctl was built without the fuse feature");
                 mount_guard.unmount()?;
                 return Ok(());
@@ -106,7 +109,8 @@ fn views_fuse_mount_is_read_only_and_serves_links_from_a_loop_mount() -> Result<
     );
     assert_eq!(fs::read(&source)?, b"fuse episode bytes");
 
-    command_ok(Command::new(&fuse_tool).arg("-u").arg(&views))?;
+    command_ok(Command::new("umount").arg(&views))?;
+    cleanup.mounted = false;
     let mut child = cleanup.child.take().unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);
     let status = loop {
