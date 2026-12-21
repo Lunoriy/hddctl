@@ -107,16 +107,20 @@ pub fn parse(path: &Path) -> Option<Release> {
     if !is_video(path) {
         return None;
     }
-    let stem = path.file_stem()?.to_str()?;
-    let normalized = stem
-        .replace('【', "[")
+    parse_stem(path.file_stem()?.to_str()?)
+}
+
+pub(crate) fn normalize_stem(stem: &str) -> String {
+    stem.replace('【', "[")
         .replace('】', "]")
-        .replace(['\u{2013}', '\u{2014}'], "-");
+        .replace(['\u{2013}', '\u{2014}'], "-")
+}
+
+pub(crate) fn parse_stem(stem: &str) -> Option<Release> {
+    let normalized = normalize_stem(stem);
     let (group, body) = leading_group(normalized.trim());
     let body = body.replace('_', " ");
-    let captures = SEASON_EPISODE
-        .captures(&body)
-        .or_else(|| DASH_EPISODE.captures(&body))?;
+    let captures = episode_tokens(&body)?;
     let title = captures.name("title")?.as_str();
     let tail = captures.name("tail")?.as_str();
     if EPISODE_RANGE.is_match(tail) {
@@ -124,14 +128,8 @@ pub fn parse(path: &Path) -> Option<Release> {
     }
     let (title, season) = if let Some(season) = captures.name("season") {
         (title, season.as_str().parse().ok()?)
-    } else if let Some(suffix) = SEASON_SUFFIX.captures(title) {
-        let number = suffix.name("number").or_else(|| suffix.name("ordinal"))?;
-        (
-            suffix.name("title")?.as_str(),
-            number.as_str().parse().ok()?,
-        )
     } else {
-        (title, 1)
+        title_season(title)?
     };
     let show = clean_title(title);
     if show.is_empty() || show.chars().any(char::is_control) {
@@ -152,7 +150,29 @@ pub fn parse(path: &Path) -> Option<Release> {
     })
 }
 
-fn leading_group(mut body: &str) -> (Option<String>, &str) {
+fn episode_tokens(body: &str) -> Option<regex::Captures<'_>> {
+    SEASON_EPISODE
+        .captures(body)
+        .or_else(|| DASH_EPISODE.captures(body))
+}
+
+pub(crate) fn episode_tail(body: &str) -> Option<&str> {
+    Some(episode_tokens(body)?.name("tail")?.as_str())
+}
+
+pub(crate) fn title_season(title: &str) -> Option<(&str, u32)> {
+    if let Some(suffix) = SEASON_SUFFIX.captures(title) {
+        let number = suffix.name("number").or_else(|| suffix.name("ordinal"))?;
+        Some((
+            suffix.name("title")?.as_str(),
+            number.as_str().parse().ok()?,
+        ))
+    } else {
+        Some((title, 1))
+    }
+}
+
+pub(crate) fn leading_group(mut body: &str) -> (Option<String>, &str) {
     let mut group = None;
     while let Some(rest) = body.strip_prefix('[')
         && let Some((tag, remaining)) = rest.split_once(']')
@@ -172,7 +192,7 @@ fn leading_group(mut body: &str) -> (Option<String>, &str) {
     (group, body)
 }
 
-fn clean_title(title: &str) -> String {
+pub(crate) fn clean_title(title: &str) -> String {
     let title = title.trim();
     if !title.contains(char::is_whitespace) && title.trim_matches('.').contains('.') {
         title

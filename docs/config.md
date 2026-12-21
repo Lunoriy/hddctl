@@ -9,7 +9,7 @@ Copy `pool.example.toml` to `pool.toml` and list each disk by serial. Relative p
 | Key | Meaning |
 | --- | --- |
 | `merged` | Path to the merged pool view. Required. |
-| `catalog` | Catalog database file. Default `catalog.sqlite3`. |
+| `catalog` | Catalog database file. Default `catalog.sqlite3`. Keep it outside the library disks so `audit` can read it while they sleep. A scan on an awake drive records MKV/MP4 header signatures for subsequent audits. Older scan entries still support filename and size checks. |
 | `views` | Symlink view tree path. Default `views`. |
 | `cold_shelf_days` | Days before idle cataloged disks leave the pool on apply. Default `30`. Set `0` to disable the idle rule. |
 | `binge_cache` | When `true`, `watch` prefetches coming episodes and `watch --play` uses the cache. Default `false`. |

@@ -111,7 +111,7 @@ pub fn dupes(snapshot: &Snapshot, pool: &Pool) -> Vec<DupeGroup> {
                 return None;
             }
             group.files.sort_by(|left, right| {
-                let rank = |file: &DupeFile| Reverse((file.resolution, file.version, file.size));
+                let rank = |file: &DupeFile| release_rank(file.resolution, file.version, file.size);
                 rank(left)
                     .cmp(&rank(right))
                     .then_with(|| left.disk.cmp(&right.disk))
@@ -121,6 +121,14 @@ pub fn dupes(snapshot: &Snapshot, pool: &Pool) -> Vec<DupeGroup> {
             Some(group)
         })
         .collect()
+}
+
+pub(crate) fn release_rank(
+    resolution: Option<u32>,
+    version: u32,
+    size: u64,
+) -> Reverse<(Option<u32>, u32, u64)> {
+    Reverse((resolution, version, size))
 }
 
 pub fn write_dupes(groups: &[DupeGroup], mut output: impl Write) -> io::Result<()> {
@@ -206,8 +214,10 @@ pub fn gaps(snapshot: &Snapshot, pool: &Pool) -> Vec<GapGroup> {
         .filter_map(|((_, season), entries)| {
             let highest_seen = entries.present.last().copied();
             let missing_to_highest =
-                highest_seen.map_or_else(Vec::new, |last| missing(&entries.present, last));
-            let missing_to_expected = entries.expected.map(|last| missing(&entries.present, last));
+                highest_seen.map_or_else(Vec::new, |last| missing(&entries.present, 1, last));
+            let missing_to_expected = entries
+                .expected
+                .map(|last| missing(&entries.present, 1, last));
             if missing_to_highest.is_empty()
                 && missing_to_expected.as_ref().is_none_or(Vec::is_empty)
             {
@@ -225,10 +235,9 @@ pub fn gaps(snapshot: &Snapshot, pool: &Pool) -> Vec<GapGroup> {
         .collect()
 }
 
-fn missing(present: &BTreeSet<u32>, last: u32) -> Vec<EpisodeRange> {
+pub(crate) fn missing(present: &BTreeSet<u32>, mut first: u32, last: u32) -> Vec<EpisodeRange> {
     let mut ranges = Vec::new();
-    let mut first = 1;
-    for episode in present.range(..=last).copied() {
+    for episode in present.range(first..=last).copied() {
         if episode > first {
             ranges.push(EpisodeRange {
                 first,
@@ -243,7 +252,7 @@ fn missing(present: &BTreeSet<u32>, last: u32) -> Vec<EpisodeRange> {
     ranges
 }
 
-fn range_text(ranges: &[EpisodeRange]) -> String {
+pub(crate) fn range_text(ranges: &[EpisodeRange]) -> String {
     if ranges.is_empty() {
         return "none".into();
     }

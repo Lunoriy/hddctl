@@ -92,3 +92,6 @@ fn selftest_checks_fuse_transfer_and_views_and_cleans_up() -> Result<()> {
     }
     Ok(())
 }
+
+#[path = "support/audit.rs"]
+mod audit;

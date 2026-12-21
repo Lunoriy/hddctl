@@ -10,12 +10,15 @@ pub(crate) use views::ViewSnapshot;
 #[cfg(feature = "fuse")]
 pub(crate) use views::ViewFile;
 
+use crate::audit::Container;
+use crate::devices::open_beneath;
 use crate::names::{self, Episode, MAX_EPISODE};
 use crate::playback::habit::{LocalTime, Sample};
 use crate::pool::{Drive, Pool};
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
 use std::collections::{BTreeMap, HashSet};
+use std::fs::File;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -300,6 +303,39 @@ impl Catalog {
         })
     }
 
+    pub(crate) fn audit_inventory(&self, headers: bool) -> Result<AuditInventory> {
+        let tx = self.0.unchecked_transaction()?;
+        let scanned = {
+            let mut query = tx.prepare("SELECT serial FROM scans")?;
+            query
+                .query_map([], |row| row.get(0))?
+                .collect::<rusqlite::Result<_>>()?
+        };
+        let version: u32 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        let files = {
+            let header_column = if headers && version >= 6 {
+                "container_header"
+            } else {
+                "NULL"
+            };
+            let mut query = tx.prepare(&format!(
+                "SELECT serial, path, size, {header_column} FROM files ORDER BY serial, path"
+            ))?;
+            query
+                .query_map([], |row| {
+                    Ok(AuditFile {
+                        serial: row.get(0)?,
+                        path: path_from(row.get(1)?),
+                        size: row.get(2)?,
+                        header: row.get(3)?,
+                    })
+                })?
+                .collect::<rusqlite::Result<_>>()?
+        };
+        tx.commit()?;
+        Ok(AuditInventory { files, scanned })
+    }
+
     pub(crate) fn record_start(
         &self,
         serial: &str,
@@ -382,12 +418,13 @@ impl Catalog {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         validate_mount()?;
         ensure!(root.is_dir(), "{} is not a directory", root.display());
+        let root_fd = File::open(root)?;
         tx.execute("DELETE FROM files WHERE serial = ?1", [&drive.serial])?;
         let mut count = 0;
         {
             let mut insert = tx.prepare(
-                "INSERT INTO files (serial, path, show, episode, size, mtime, mtime_nsec, show_key, season, filename_key, release_group, group_key, studio)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                "INSERT INTO files (serial, path, show, episode, size, mtime, mtime_nsec, show_key, season, filename_key, release_group, group_key, studio, container_header)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
             )?;
             for entry in WalkDir::new(root)
                 .follow_links(false)
@@ -397,8 +434,13 @@ impl Catalog {
                 if !entry.file_type().is_file() {
                     continue;
                 }
-                let path = entry.path().strip_prefix(root)?.as_os_str().as_bytes();
+                let path = entry.path().strip_prefix(root)?;
                 let metadata = entry.metadata()?;
+                let header = if metadata.len() > 0 && Container::expected(path).is_some() {
+                    open_beneath(&root_fd, path).and_then(Container::read).ok()
+                } else {
+                    None
+                };
                 let release = names::parse(entry.path());
                 let release = release.as_ref();
                 let group = release.and_then(|release| release.group.as_deref());
@@ -408,7 +450,7 @@ impl Catalog {
                     .and_then(|bytes| String::from_utf8(bytes).ok());
                 insert.execute(params![
                     drive.serial,
-                    path,
+                    path.as_os_str().as_bytes(),
                     release.map(|release| release.show.as_str()),
                     release.map(|release| release.episode.as_str()),
                     metadata.len(),
@@ -423,6 +465,7 @@ impl Catalog {
                         .as_deref()
                         .map(str::trim)
                         .filter(|studio| !studio.is_empty()),
+                    header,
                 ])?;
                 count += 1;
             }
@@ -455,7 +498,7 @@ fn path_from(bytes: Vec<u8>) -> PathBuf {
 }
 
 fn migrate(db: &mut Connection) -> Result<()> {
-    const VERSION: u32 = 5;
+    const VERSION: u32 = 6;
     let version: u32 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
     ensure!(
         version <= VERSION,
@@ -550,8 +593,11 @@ fn migrate(db: &mut Connection) -> Result<()> {
                 updated_at INTEGER NOT NULL, status TEXT NOT NULL
              );",
         )?;
-        tx.pragma_update(None, "user_version", VERSION)?;
     }
+    if version < 6 {
+        tx.execute_batch("ALTER TABLE files ADD COLUMN container_header TEXT;")?;
+    }
+    tx.pragma_update(None, "user_version", VERSION)?;
     tx.commit()?;
     Ok(())
 }
@@ -560,6 +606,18 @@ pub struct CatalogFile {
     pub serial: String,
     pub path: PathBuf,
     pub size: u64,
+}
+
+pub(crate) struct AuditFile {
+    pub serial: String,
+    pub path: PathBuf,
+    pub size: u64,
+    pub header: Option<String>,
+}
+
+pub(crate) struct AuditInventory {
+    pub files: Vec<AuditFile>,
+    pub scanned: HashSet<String>,
 }
 
 pub struct ExpectedCount {
