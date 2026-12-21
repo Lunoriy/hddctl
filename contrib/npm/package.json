@@ -1,6 +1,6 @@
 {
   "name": "hddctl",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Manage a sleeping JBOD anime library on Linux",
   "license": "GPL-2.0-only",
   "bin": {

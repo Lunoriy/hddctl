@@ -7,7 +7,7 @@ RUN cargo build --release --locked
 
 FROM debian:bookworm-slim
 LABEL org.opencontainers.image.title="hddctl" \
-    org.opencontainers.image.version="0.3.0" \
+    org.opencontainers.image.version="0.4.0" \
     org.opencontainers.image.description="Manage a sleeping JBOD anime library on Linux" \
     org.opencontainers.image.licenses="GPL-2.0-only" \
     org.opencontainers.image.source="https://github.com/Lunoriy/hddctl"

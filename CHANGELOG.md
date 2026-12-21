@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.4.0 - 2026-12-21
+
+### Migration planner
+
+- Add `hddctl migrate --dry-run` to plan the move from a mergerfs pool to the built-in pool.
+- Read mergerfs branches and options from `/proc/mounts`, or use `--branches PATH,PATH`. Add `--json`.
+- Check branch filesystem, size, free space, mount state, and config entry. Refuse unconfigured branches, full disks, duplicate paths, and overfilled disks.
+- Group shows as clean, split, or pinned under `allocation = "show"`, order moves by bytes, and list steps with rollback notes.
+- Change no files, mounts, or config. Skip sleeping disks without probing and use the catalog index for their placement.
+- `--apply` is reserved and exits with code 2 and `not implemented yet`.
+
 ## 0.3.0 - 2026-12-21
 
 ### Hardware selftest
