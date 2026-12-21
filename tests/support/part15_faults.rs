@@ -512,7 +512,7 @@ fn dm_fault_ready(script: &Path) -> Option<PathBuf> {
         fault_skip("scripts/fault-inject.sh is missing");
         return None;
     }
-    for module in ["dm_mod", "dm_flakey", "dm_error"] {
+    for module in ["dm_mod", "dm_flakey"] {
         let status = Command::new("modprobe").arg(module).status();
         if !status.is_ok_and(|status| status.success()) {
             fault_skip(&format!("kernel module {module} is unavailable"));
