@@ -1,0 +1,31 @@
+# Set the hwmon platform and channels from fan2go detect, then enable this fan.
+fans: []
+# fans:
+#   - id: jbod
+#     hwmon:
+#       platform: REPLACE_WITH_HWMON_PLATFORM
+#       rpmChannel: 1
+#       pwmChannel: 1
+#     curve: jbod_temperature
+#     neverStop: true
+#     onSensorFailure: max
+
+tempSensorPollingRate: 5s
+sensorStaleTimeout: 30s
+
+sensors:
+  - id: hottest_drive
+    cmd:
+      exec: @HDDCTL@
+      args: ["--config", @POOL_CONFIG@, "temp", "--hottest"]
+      timeout: 4s
+      runAsRoot: true
+
+curves:
+  - id: jbod_temperature
+    linear:
+      sensor: hottest_drive
+      steps:
+        - 30: 35%
+        - 40: 65%
+        - 50: 100%

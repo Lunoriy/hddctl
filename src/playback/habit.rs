@@ -184,12 +184,12 @@ mod tests {
             Ok(())
         };
         for (day, minute) in [(2, 1202), (9, 1201), (16, 1200), (23, 1203)] {
-            catalog.record_start("A", time(day, 2, minute))?;
+            catalog.record_start("A", time(day, 2, minute), None)?;
             for other in 1220..1230 {
-                catalog.record_start("B", time(day, 2, other))?;
+                catalog.record_start("B", time(day, 2, other), None)?;
             }
         }
-        catalog.record_start("B", time(3, 3, 1201))?;
+        catalog.record_start("B", time(3, 3, 1201), None)?;
         tick(&pool, &catalog, time(30, 2, 1197), wake)?;
         pool.habit_spin_up = false;
         tick(&pool, &catalog, time(30, 2, 1198), wake)?;
@@ -199,7 +199,7 @@ mod tests {
         let restarted = Catalog::open_write(&file)?;
         tick(&pool, &restarted, time(30, 2, 1199), wake)?;
         assert_eq!(*wakes.borrow(), ["A"]);
-        catalog.record_start("B", time(37, 2, 1000))?;
+        catalog.record_start("B", time(37, 2, 1000), None)?;
         tick(&pool, &restarted, time(37, 2, 1198), wake)?;
         assert_eq!(*wakes.borrow(), ["A"]);
         Ok(())

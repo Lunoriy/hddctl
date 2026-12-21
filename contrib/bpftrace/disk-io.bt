@@ -1,0 +1,35 @@
+#!/usr/bin/env bpftrace
+
+tracepoint:block:block_rq_complete
+/args->nr_sector > 0 && args->error == 0/
+{
+    $major = args->dev >> 20;
+    $minor = args->dev & 0xfffff;
+    $bytes = (uint64)args->nr_sector * 512;
+
+    // A preflush can prefix the operation letter with F.
+    $op = args->rwbs[0];
+    if ($op == 70) {
+        $op = args->rwbs[1];
+    }
+    if ($op == 82) {
+        @read[$major, $minor] = sum($bytes);
+    } else if ($op == 87) {
+        @write[$major, $minor] = sum($bytes);
+    }
+}
+
+interval:s:2
+{
+    print(@read);
+    print(@write);
+    clear(@read);
+    clear(@write);
+    printf("hddctl tick\n");
+}
+
+END
+{
+    clear(@read);
+    clear(@write);
+}

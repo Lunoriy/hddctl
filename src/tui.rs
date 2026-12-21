@@ -1,15 +1,17 @@
 use crate::activity::Watch;
 use crate::catalog::Catalog;
-use crate::devices::{Linux, Spin};
+use crate::devices::{Block as Device, Linux, Spin};
+use crate::io_stats::{Bytes, HEAT_INTERVAL, Heat, HeatSampler};
 use crate::playback::unix_now;
 use crate::pool::{Pool, matching_disk, merge_mount, mounted_drive};
 use anyhow::Result;
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use ratatui::layout::{Constraint, Layout};
 use ratatui::style::{Color, Style};
+use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Paragraph, Row, Table, TableState, Wrap};
 use ratatui::{DefaultTerminal, Frame};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::CString;
 use std::io;
 use std::mem::MaybeUninit;
@@ -25,6 +27,7 @@ const FRAME_INTERVAL: Duration = Duration::from_millis(200);
 #[derive(Debug)]
 struct DiskRow {
     name: String,
+    serial: String,
     spin: Spin,
     temperature: Option<i64>,
     free: Option<u128>,
@@ -35,18 +38,18 @@ struct DiskRow {
 fn poll_disks(
     pool: &Pool,
     linux: &Linux,
+    disks: &[Device],
     free_cache: &mut HashMap<String, (u64, u128)>,
 ) -> Result<Vec<DiskRow>> {
-    let disks = linux.disks()?;
     let mounts = linux.mounts()?;
     let cold = Catalog::cold_serials(&pool.catalog, pool.cold_shelf_days, unix_now()?)?;
     let mut rows = Vec::with_capacity(pool.drives.len());
     for drive in &pool.drives {
-        let disk = matching_disk(drive, &disks)?;
+        let disk = matching_disk(drive, disks)?;
         let (spin, temperature) = disk.map_or((Spin::Missing, None), |disk| linux.telemetry(disk));
         let mut free = None;
         let mut cached = false;
-        let mounted = mounted_drive(drive, &disks, &mounts);
+        let mounted = mounted_drive(drive, disks, &mounts);
         let mount = mounted.as_ref().ok().and_then(|mount| *mount);
         if spin == Spin::Active
             && let Some(mount) = mount
@@ -65,6 +68,7 @@ fn poll_disks(
         }
         rows.push(DiskRow {
             name: drive.name.clone(),
+            serial: drive.serial.clone(),
             spin,
             temperature,
             free,
@@ -105,7 +109,10 @@ fn dashboard(terminal: &mut DefaultTerminal, pool: Arc<Pool>) -> Result<()> {
         let linux = Linux::default();
         let mut free_cache = HashMap::new();
         loop {
-            let snapshot = poll_disks(&config, &linux, &mut free_cache);
+            let snapshot = linux.disks().and_then(|disks| {
+                let rows = poll_disks(&config, &linux, &disks, &mut free_cache)?;
+                Ok((rows, disks))
+            });
             if let Err(mpsc::TrySendError::Disconnected(_)) = snapshots.try_send(snapshot) {
                 break;
             }
@@ -123,6 +130,7 @@ fn dashboard(terminal: &mut DefaultTerminal, pool: Arc<Pool>) -> Result<()> {
         .iter()
         .map(|drive| DiskRow {
             name: drive.name.clone(),
+            serial: drive.serial.clone(),
             spin: Spin::Unknown,
             temperature: None,
             free: None,
@@ -130,22 +138,35 @@ fn dashboard(terminal: &mut DefaultTerminal, pool: Arc<Pool>) -> Result<()> {
             cold: false,
         })
         .collect();
+    let mut disks = Vec::new();
+    let mut io = HeatSampler::new(!pool.drives.is_empty());
+    let mut heat = Heat::default();
+    let mut next_sample = Instant::now();
     let mut status = String::new();
     let mut table = TableState::default();
     let mut activity = Activity::default();
     loop {
         if let Ok(snapshot) = receiver.try_recv() {
             match snapshot {
-                Ok(new_rows) => {
+                Ok((new_rows, devices)) => {
                     rows = new_rows;
+                    disks = devices;
                     status.clear();
                 }
-                Err(error) => status = format!("Disk poll failed: {error:#}"),
+                Err(error) => {
+                    disks.clear();
+                    status = format!("Disk poll failed: {error:#}");
+                }
             }
+        }
+        let now = Instant::now();
+        if now >= next_sample {
+            heat = io.tick(&pool, &disks);
+            next_sample = now + HEAT_INTERVAL;
         }
         activity.poll(&pool.merged);
         terminal.draw(|frame| {
-            render(frame, &rows, &activity.label, &status, &mut table);
+            render(frame, &rows, &heat, &activity.label, &status, &mut table);
         })?;
         if event::poll(FRAME_INTERVAL)?
             && let Event::Key(key) = event::read()?
@@ -244,9 +265,35 @@ fn display_path(path: &Path) -> String {
     display
 }
 
+fn heat_cells(history: Option<&VecDeque<Bytes>>, width: usize, reading: bool) -> Line<'static> {
+    let hue = if reading { Color::Cyan } else { Color::Yellow };
+    let start = crate::io_stats::HISTORY.saturating_sub(history.map_or(0, VecDeque::len));
+    let spans: Vec<_> = (0..width)
+        .map(|col| {
+            let lower = col * crate::io_stats::HISTORY / width;
+            let upper = (col + 1) * crate::io_stats::HISTORY / width;
+            let peak = (lower..upper)
+                .filter_map(|index| history?.get(index.checked_sub(start)?))
+                .map(|bytes| if reading { bytes.read } else { bytes.written })
+                .max();
+            let (glyph, color) = match peak {
+                None => (" ", Color::DarkGray),
+                Some(0) => ("·", Color::DarkGray),
+                Some(1..=131_072) => ("▂", hue),
+                Some(131_073..=2_097_152) => ("▄", hue),
+                Some(2_097_153..=33_554_432) => ("▆", hue),
+                Some(_) => ("█", hue),
+            };
+            Span::styled(glyph, Style::default().fg(color))
+        })
+        .collect();
+    Line::from(spans)
+}
+
 fn render(
     frame: &mut Frame,
     disks: &[DiskRow],
+    heat: &Heat,
     activity: &str,
     status: &str,
     state: &mut TableState,
@@ -263,6 +310,7 @@ fn render(
             drives,
         );
     } else {
+        let width = (usize::from(drives.width.saturating_sub(8)) * 15 / 100).clamp(1, 24);
         let rows = disks.iter().map(|disk| {
             let spin = match disk.spin {
                 Spin::Active => "Active",
@@ -285,26 +333,33 @@ fn render(
                 },
             );
             let shelf = if disk.cold { "Cold shelf" } else { "—" };
+            let history = heat.history.get(&disk.serial);
             Row::new([
-                disk.name.clone(),
-                spin.into(),
-                temperature,
-                free,
-                shelf.into(),
+                Line::from(disk.name.clone()),
+                Line::from(spin),
+                Line::from(temperature),
+                Line::from(free),
+                Line::from(shelf),
+                heat_cells(history, width, true),
+                heat_cells(history, width, false),
             ])
         });
         let table = Table::new(
             rows,
             [
-                Constraint::Percentage(18),
-                Constraint::Percentage(20),
-                Constraint::Percentage(18),
-                Constraint::Percentage(20),
-                Constraint::Percentage(24),
+                Constraint::Percentage(12),
+                Constraint::Percentage(13),
+                Constraint::Percentage(12),
+                Constraint::Percentage(16),
+                Constraint::Percentage(16),
+                Constraint::Percentage(15),
+                Constraint::Percentage(16),
             ],
         )
-        .header(Row::new(["Disk", "Spin", "Temp", "Free", "Shelf"]))
-        .block(Block::bordered().title("Drives"))
+        .header(Row::new([
+            "Disk", "Spin", "Temp", "Free", "Shelf", "Read", "Write",
+        ]))
+        .block(Block::bordered().title(format!("Drives · I/O {} · 3 min", heat.source.label())))
         .row_highlight_style(Style::default().bg(Color::DarkGray));
         frame.render_stateful_widget(table, drives, state);
     }
@@ -335,7 +390,19 @@ mod tests {
     fn contents(disks: &[DiskRow], current: &str, size: (u16, u16)) -> Result<String> {
         let backend = TestBackend::new(size.0, size.1);
         let mut terminal = Terminal::new(backend)?;
-        terminal.draw(|frame| render(frame, disks, current, "", &mut TableState::default()))?;
+        let mut heat = Heat {
+            source: crate::io_stats::Source::Diskstats,
+            ..Heat::default()
+        };
+        heat.history.insert(
+            "s1".into(),
+            VecDeque::from([Bytes {
+                read: 8_000_000,
+                written: 320_000,
+            }]),
+        );
+        terminal
+            .draw(|frame| render(frame, disks, &heat, current, "", &mut TableState::default()))?;
         Ok(terminal
             .backend()
             .buffer()
@@ -359,6 +426,7 @@ mod tests {
         let rows = [
             DiskRow {
                 name: "d1".into(),
+                serial: "s1".into(),
                 spin: Spin::Active,
                 temperature: Some(36_500),
                 free: Some(2 << 30),
@@ -367,6 +435,7 @@ mod tests {
             },
             DiskRow {
                 name: "d2".into(),
+                serial: "s2".into(),
                 spin: Spin::Standby,
                 temperature: None,
                 free: Some(5 << 30),
@@ -384,6 +453,11 @@ mod tests {
             "5.0 GiB *",
             "Cold shelf",
             "Frieren - 12.mkv",
+            "/proc/diskstats",
+            "Read",
+            "Write",
+            "▆",
+            "▄",
         ] {
             assert!(view.contains(expected), "missing {expected}");
         }

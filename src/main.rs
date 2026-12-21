@@ -5,7 +5,7 @@ use hddctl::devices::Linux;
 use hddctl::playback::{self, unix_now};
 use hddctl::pool::{self, LinuxHost, Pool, mounted_drive};
 use hddctl::tui;
-use hddctl::{catalog, intake, integrity, report, scrub, verify};
+use hddctl::{catalog, fans, health, intake, integrity, report, scrub, verify, wrapped};
 use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -104,6 +104,25 @@ enum Command {
     Shelve { drive: String },
     /// Record file opens and run enabled playback tasks in the foreground.
     Watch,
+    /// Sample and report SMART trends without waking standby disks.
+    Health,
+    /// Write a fan2go sensor and fan curve stub.
+    Fans {
+        #[arg(long, default_value = "contrib/fan2go/fan2go.yaml")]
+        output: PathBuf,
+    },
+    /// Print the hottest awake drive temperature in millidegrees Celsius.
+    Temp {
+        #[arg(long, required = true)]
+        hottest: bool,
+    },
+    /// Summarize recorded drive and viewing activity for a UTC year.
+    Wrapped {
+        #[arg(long)]
+        year: u32,
+        #[arg(long)]
+        json: bool,
+    },
     /// Watch disk telemetry and file reads.
     Tui,
 }
@@ -148,6 +167,11 @@ fn main() -> Result<ExitCode> {
     } = &cli.command
     {
         return write_crc(&[integrity::check_path(path)], *json);
+    }
+    if let Command::Fans { output } = &cli.command {
+        fans::write_stub(output, &cli.config)?;
+        println!("Wrote {}", output.display());
+        return Ok(ExitCode::SUCCESS);
     }
     let config = Pool::load(&cli.config)?;
     match cli.command {
@@ -288,6 +312,24 @@ fn main() -> Result<ExitCode> {
             println!("Shelved {} [{}].", drive.name, drive.serial);
         }
         Command::Watch => playback::watch(&config)?,
+        Command::Health => health::show(&config, io::stdout().lock())?,
+        Command::Temp { .. } => {
+            if let Some(temperature) = fans::hottest(&config)? {
+                println!("{temperature}");
+            } else {
+                eprintln!("No reading from an awake drivetemp sensor.");
+                return Ok(ExitCode::FAILURE);
+            }
+        }
+        Command::Wrapped { year, json } => {
+            let summary = wrapped::summary(&config, year, unix_now()?)?;
+            if json {
+                report::write_json(&summary, io::stdout().lock())?;
+            } else {
+                print!("{summary}");
+            }
+        }
+        Command::Fans { .. } => unreachable!("handled without loading the pool"),
         Command::Tui => tui::run(config)?,
     }
     Ok(ExitCode::SUCCESS)

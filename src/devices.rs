@@ -114,6 +114,32 @@ impl Linux {
         }
     }
 
+    pub(crate) fn hottest(&self, pool: &crate::pool::Pool, disks: &[Block]) -> Result<Option<i64>> {
+        let mut highest = None;
+        for drive in &pool.drives {
+            if let Some(disk) = crate::pool::matching_disk(drive, disks)?
+                && let Some(temperature) = self.telemetry(disk).1
+            {
+                highest =
+                    Some(highest.map_or(temperature, |current: i64| current.max(temperature)));
+            }
+        }
+        Ok(highest)
+    }
+
+    pub(crate) fn disk_sequence(&self, disk: &Block) -> Option<u64> {
+        fs::read_to_string(
+            self.sys
+                .join("dev/block")
+                .join(&disk.number)
+                .join("diskseq"),
+        )
+        .ok()?
+        .trim()
+        .parse()
+        .ok()
+    }
+
     pub fn telemetry(&self, disk: &Block) -> (Spin, Option<i64>) {
         let spin = self.spin(disk);
         let temperature = if spin == Spin::Active {
@@ -210,19 +236,20 @@ fn temperature_at(device: &Path) -> Option<i64> {
         .filter_map(|entry| Some(entry.ok()?.path()))
         .collect();
     sensors.sort();
-    for sensor in sensors {
-        let name = fs::read_to_string(sensor.join("name"));
-        if !name.as_deref().is_ok_and(|name| name.trim() == "drivetemp") {
-            continue;
-        }
-        if let Some(value) = fs::read_to_string(sensor.join("temp1_input"))
-            .ok()
-            .and_then(|value| value.trim().parse().ok())
-        {
-            return Some(value);
-        }
-    }
-    None
+    sensors
+        .into_iter()
+        .filter_map(|sensor| {
+            let name = fs::read_to_string(sensor.join("name")).ok()?;
+            if name.trim() != "drivetemp" {
+                return None;
+            }
+            fs::read_to_string(sensor.join("temp1_input"))
+                .ok()?
+                .trim()
+                .parse()
+                .ok()
+        })
+        .max()
 }
 
 pub fn checked(
@@ -408,6 +435,73 @@ printf ' drive state is: %s\n' "$(cat state)"
             fs::read_to_string(root.path().join("calls"))?,
             "-C /dev/sda\n".repeat(3)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn hottest_reports_the_maximum_of_awake_drivetemp_sensors() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir()?;
+        let linux = Linux {
+            sys: root.path().join("sys"),
+            mountinfo: root.path().join("mountinfo"),
+            hdparm: root.path().join("hdparm"),
+        };
+        fs::write(
+            &linux.hdparm,
+            r#"#!/bin/sh
+case "$2" in
+    /dev/sdb) printf 'drive state is: standby\n';;
+    *) printf 'drive state is: active/idle\n';;
+esac
+"#,
+        )?;
+        fs::set_permissions(&linux.hdparm, fs::Permissions::from_mode(0o755))?;
+        let pool: crate::pool::Pool = toml::from_str(
+            r#"
+            merged = "/pool"
+            [[drives]]
+            name = "d1"
+            serial = "A"
+            mount = "/d1"
+            [[drives]]
+            name = "d2"
+            serial = "B"
+            mount = "/d2"
+            [[drives]]
+            name = "d3"
+            serial = "C"
+            mount = "/d3"
+        "#,
+        )?;
+        let mut disks = Vec::new();
+        for (serial, device, number, temperature) in [
+            ("A", "/dev/sda", "8:0", "36250"),
+            ("B", "/dev/sdb", "8:16", "61000"),
+            ("C", "/dev/sdc", "8:32", "41375"),
+        ] {
+            for (index, value) in [temperature, "40000"].into_iter().enumerate() {
+                let sensor = linux
+                    .sys
+                    .join("dev/block")
+                    .join(number)
+                    .join(format!("device/hwmon/hwmon{index}"));
+                fs::create_dir_all(&sensor)?;
+                fs::write(sensor.join("name"), "drivetemp\n")?;
+                fs::write(sensor.join("temp1_input"), value)?;
+            }
+            disks.push(Block {
+                path: device.into(),
+                kind: "disk".into(),
+                serial: Some(serial.into()),
+                number: number.into(),
+                ro: false,
+                children: Vec::new(),
+            });
+        }
+        assert_eq!(linux.hottest(&pool, &disks)?, Some(41_375));
+        assert_eq!(linux.hottest(&pool, &disks[1..2])?, None);
         Ok(())
     }
 

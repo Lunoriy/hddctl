@@ -1,8 +1,11 @@
 mod activity;
 pub mod catalog;
 pub mod devices;
+pub mod fans;
+pub mod health;
 pub mod intake;
 pub mod integrity;
+mod io_stats;
 pub mod names;
 mod ntfy;
 pub mod playback;
@@ -11,3 +14,4 @@ pub mod report;
 pub mod scrub;
 pub mod tui;
 pub mod verify;
+pub mod wrapped;

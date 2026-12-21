@@ -17,3 +17,7 @@ Enable `binge_cache` to advise read-ahead for the next two episodes on already a
 For disk intake, install the rule from `contrib/udev/` in `/etc/udev/rules.d/` and the service in `/etc/systemd/system/`. The service uses `/usr/local/bin/hddctl` and `/etc/hddctl/pool.toml`. Set `ntfy_topic` to enable approval notifications. Approve an arrival locally with the `intake confirm` command from its notification. Confirmed drives are saved in `pool.toml`.
 
 `scan` establishes BLAKE3 baselines. `verify` compares file bytes with the catalog and `user.hddctl.blake3`. Run `scrub` alongside `watch` to spread checks on active, mounted disks over the configured cycle. `find` and `shelf list` read the local catalog with disks unmounted.
+
+`watch` records SMART, disk I/O, and playback history. `health` checks SMART trends with `smartctl` and uses the configured ntfy topic for new act alerts. The TUI uses bpftrace when available and falls back to `/proc/diskstats`. `wrapped` summarizes recorded activity for a UTC year.
+
+`fans` writes a fan2go stub. Bind the curve to your fan channels before enabling it. `temp --hottest` prints millidegrees Celsius and exits with an error when no awake drive supplies a reading.

@@ -1,7 +1,9 @@
 mod safety;
 mod search;
+mod telemetry;
 pub(crate) use safety::{Progress, VerificationFile};
 pub use search::{find, shelf_list};
+pub(crate) use telemetry::{IoInterval, PlaybackInterval, SmartAttribute, SmartSample};
 
 use crate::names::{self, Episode, MAX_EPISODE};
 use crate::playback::habit::{LocalTime, Sample};
@@ -83,6 +85,41 @@ const SAFETY_SCHEMA: &str = "
         heartbeat INTEGER NOT NULL
     );
     CREATE TABLE playing_disks (serial TEXT PRIMARY KEY);
+";
+
+const TELEMETRY_SCHEMA: &str = "
+    CREATE TABLE smart_samples (
+        serial TEXT NOT NULL, sampled_at INTEGER NOT NULL,
+        temperature INTEGER, power_on_hours INTEGER, start_stop INTEGER, load_cycles INTEGER,
+        PRIMARY KEY (serial, sampled_at)
+    );
+    CREATE TABLE smart_attributes (
+        serial TEXT NOT NULL, sampled_at INTEGER NOT NULL, attribute INTEGER NOT NULL,
+        raw INTEGER, normalized INTEGER,
+        PRIMARY KEY (serial, sampled_at, attribute)
+    );
+    CREATE TABLE smart_alerts (
+        serial TEXT PRIMARY KEY, state INTEGER NOT NULL, sent INTEGER NOT NULL DEFAULT 0,
+        retry_at INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE TABLE io_intervals (
+        serial TEXT NOT NULL, start_at INTEGER NOT NULL, end_at INTEGER NOT NULL,
+        read_bytes INTEGER, written_bytes INTEGER, spun_seconds INTEGER,
+        PRIMARY KEY (serial, start_at, end_at)
+    );
+    CREATE INDEX io_intervals_time ON io_intervals (end_at, start_at);
+    CREATE TABLE show_opens (
+        minute INTEGER NOT NULL, show_key TEXT NOT NULL, show TEXT NOT NULL,
+        last_at INTEGER NOT NULL, opens INTEGER NOT NULL,
+        PRIMARY KEY (minute, show_key)
+    );
+    CREATE INDEX show_opens_by_title ON show_opens (show_key, last_at);
+    ALTER TABLE playbacks ADD COLUMN show TEXT;
+    ALTER TABLE playbacks ADD COLUMN show_key TEXT;
+    ALTER TABLE playbacks ADD COLUMN season INTEGER;
+    ALTER TABLE playbacks ADD COLUMN episode TEXT;
+    ALTER TABLE playbacks ADD COLUMN ended_at INTEGER;
+    CREATE INDEX playbacks_started_at ON playbacks (started_at) WHERE show_key IS NOT NULL;
 ";
 
 pub struct Catalog(Connection);
@@ -265,13 +302,20 @@ impl Catalog {
         })
     }
 
-    pub(crate) fn record_start(&self, serial: &str, time: LocalTime) -> Result<()> {
+    pub(crate) fn record_start(
+        &self,
+        serial: &str,
+        time: LocalTime,
+        release: Option<&names::Release>,
+    ) -> Result<i64> {
         self.0.execute(
-            "INSERT INTO playbacks (started_at, local_day, weekday, minute, serial)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![time.unix, time.day, time.weekday, time.minute, serial],
+            "INSERT INTO playbacks (started_at, local_day, weekday, minute, serial, show, show_key, season, episode)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![time.unix, time.day, time.weekday, time.minute, serial,
+                release.map(|item| item.show.as_str()), release.map(|item| names::show_key(&item.show)),
+                release.map(|item| item.season), release.map(|item| item.episode.as_str())],
         )?;
-        Ok(())
+        Ok(self.0.last_insert_rowid())
     }
 
     pub(crate) fn weekday_samples(&self, time: LocalTime, since: i64) -> Result<Vec<Sample>> {
@@ -377,7 +421,7 @@ fn path_from(bytes: Vec<u8>) -> PathBuf {
 }
 
 fn migrate(db: &mut Connection) -> Result<()> {
-    const VERSION: u32 = 2;
+    const VERSION: u32 = 3;
     let version: u32 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
     ensure!(
         version <= VERSION,
@@ -440,6 +484,9 @@ fn migrate(db: &mut Connection) -> Result<()> {
                 after = id;
             }
         }
+    }
+    if version < 3 {
+        tx.execute_batch(TELEMETRY_SCHEMA)?;
         tx.pragma_update(None, "user_version", VERSION)?;
     }
     tx.commit()?;

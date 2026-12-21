@@ -42,6 +42,13 @@ pub fn watch(pool: &Pool) -> Result<()> {
         } else {
             None
         };
+        let (_stop_io, stop_io) = mpsc::channel();
+        let (_stop_health, stop_health) = mpsc::channel();
+        if !pool.drives.is_empty() {
+            scope.spawn(move || crate::io_stats::collect(pool, stop_io));
+            scope.spawn(move || crate::health::collect(pool, stop_health));
+        }
+
         let (_stop, stop) = mpsc::channel();
         if pool.habit_spin_up {
             scope.spawn(move || habit::run(pool, stop));
@@ -82,7 +89,10 @@ fn watch_loop(pool: &Pool, catalog: &Catalog, mut playing: Playback) -> Result<(
             })?;
         }
         if playing.changed || heartbeat != Some(now) {
-            catalog.publish_playing(now, playing.active.values().map(String::as_str))?;
+            catalog.publish_playing(
+                now,
+                playing.active.values().map(|active| active.serial.as_str()),
+            )?;
             playing.changed = false;
             heartbeat = Some(now);
         }
@@ -90,9 +100,14 @@ fn watch_loop(pool: &Pool, catalog: &Catalog, mut playing: Playback) -> Result<(
     }
 }
 
+struct ActivePlayback {
+    serial: String,
+    event: i64,
+}
+
 #[derive(Default)]
 struct Playback {
-    active: HashMap<(i32, PathBuf), String>,
+    active: HashMap<(i32, PathBuf), ActivePlayback>,
     changed: bool,
     player: Option<(binge::PlayerState, mpsc::SyncSender<binge::Job>)>,
 }
@@ -115,8 +130,9 @@ impl Playback {
             && names::is_video(event.path)
             && !self.active.contains_key(&key);
         let closed = event.mask & libc::FAN_CLOSE != 0;
-        if closed && self.active.remove(&key).is_some() {
+        if closed && let Some(active) = self.active.remove(&key) {
             self.changed = true;
+            catalog.end_playback(active.event, now)?;
         }
         if (event.mask & libc::FAN_OPEN != 0 || started)
             && let Some(file) = event.file
@@ -124,13 +140,31 @@ impl Playback {
                 .with_context(|| format!("read source drive for {}", event.path.display()))?
         {
             catalog.record_open(&drive.serial, now)?;
+            let release = names::parse(event.path);
+            if event.mask & libc::FAN_OPEN != 0
+                && let Some(release) = &release
+            {
+                catalog.show_open(&release.show, now)?;
+            }
             if started {
-                catalog.record_start(&drive.serial, habit::LocalTime::from_unix(now)?)?;
-                if !closed {
-                    self.active.insert(key, drive.serial.clone());
+                let id = catalog.record_start(
+                    &drive.serial,
+                    habit::LocalTime::from_unix(now)?,
+                    release.as_ref(),
+                )?;
+                if closed {
+                    catalog.end_playback(id, now)?;
+                } else {
+                    self.active.insert(
+                        key,
+                        ActivePlayback {
+                            serial: drive.serial.clone(),
+                            event: id,
+                        },
+                    );
                     self.changed = true;
                 }
-                if let Some(release) = names::parse(event.path)
+                if let Some(release) = release
                     && let Some((state, worker)) = &mut self.player
                 {
                     let job = state.started(
@@ -219,6 +253,11 @@ mod tests {
             std::fs::read_to_string(state_file)?,
             r#"{"Frieren":{"1":"12"}}"#
         );
+        assert_eq!(catalog.top_show(0, now + 5)?, Some(("Frieren".into(), 1)));
+        let sessions = catalog.playback_history(now, now + 5)?;
+        assert_eq!(sessions.len(), 2);
+        assert_eq!(sessions[0].end, Some(now + 3));
+        assert_eq!(sessions[1].end, None);
         Ok(())
     }
 }
