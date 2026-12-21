@@ -5,6 +5,12 @@ cold_shelf_days = 30
 binge_cache = false
 playback_state = "playback-state.json"
 habit_spin_up = false
+# ntfy_topic = "https://ntfy.example.com/private-topic"
+intake_mount_root = "/mnt/hddctl"
+
+[scrub]
+rate_mbps = 25
+cycle_days = 28
 
 [[drives]]
 name = "d1"

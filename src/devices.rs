@@ -1,10 +1,11 @@
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 use std::ffi::{CString, OsStr, OsString};
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -123,6 +124,26 @@ impl Linux {
         };
         (spin, temperature)
     }
+}
+
+pub(crate) fn open_mounted(mount: &Mount) -> Result<File> {
+    let root = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(&mount.target)?;
+    let info = fs::read_to_string(format!("/proc/self/fdinfo/{}", root.as_raw_fd()))?;
+    let id = info
+        .lines()
+        .find_map(|line| line.strip_prefix("mnt_id:"))
+        .context("mount identity missing from fdinfo")?
+        .trim()
+        .parse::<u64>()?;
+    ensure!(
+        id == mount.id,
+        "mount changed at {}",
+        mount.target.display()
+    );
+    Ok(root)
 }
 
 pub(crate) fn open_beneath(root: &File, relative: &Path) -> io::Result<File> {

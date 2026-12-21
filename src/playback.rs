@@ -7,7 +7,7 @@ use crate::devices::Linux;
 use crate::names;
 use crate::pool::{Drive, Pool, lock_watch, merge_mount};
 use anyhow::{Context, Result};
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::fs::File;
 use std::os::unix::ffi::OsStringExt;
 use std::path::PathBuf;
@@ -61,6 +61,7 @@ fn watch_loop(pool: &Pool, catalog: &Catalog, mut playing: Playback) -> Result<(
     let linux = Linux::default();
     let mut watcher = None;
     let mut mount_id = None;
+    let mut heartbeat = None;
     loop {
         let mounts = linux.mounts()?;
         let current = merge_mount(&pool.merged, &mounts)?.map(|mount| mount.id);
@@ -70,14 +71,20 @@ fn watch_loop(pool: &Pool, catalog: &Catalog, mut playing: Playback) -> Result<(
                 .transpose()?;
             mount_id = current;
             playing.active.clear();
+            playing.changed = true;
         }
+        let now = unix_now()?;
         if let Some(watcher) = &mut watcher {
-            let now = unix_now()?;
             watcher.poll(|event| {
                 if let Err(error) = playing.observe(pool, catalog, now, event) {
                     eprintln!("Playback tracking: {error:#}");
                 }
             })?;
+        }
+        if playing.changed || heartbeat != Some(now) {
+            catalog.publish_playing(now, playing.active.values().map(String::as_str))?;
+            playing.changed = false;
+            heartbeat = Some(now);
         }
         std::thread::sleep(WATCH_INTERVAL);
     }
@@ -85,7 +92,8 @@ fn watch_loop(pool: &Pool, catalog: &Catalog, mut playing: Playback) -> Result<(
 
 #[derive(Default)]
 struct Playback {
-    active: HashSet<(i32, PathBuf)>,
+    active: HashMap<(i32, PathBuf), String>,
+    changed: bool,
     player: Option<(binge::PlayerState, mpsc::SyncSender<binge::Job>)>,
 }
 
@@ -99,15 +107,16 @@ impl Playback {
     ) -> Result<()> {
         if event.mask & libc::FAN_Q_OVERFLOW != 0 {
             self.active.clear();
+            self.changed = true;
             return Ok(());
         }
         let key = (event.pid, event.path.to_owned());
-        let episode = names::parse(event.path);
-        let started =
-            event.mask & libc::FAN_ACCESS != 0 && episode.is_some() && !self.active.contains(&key);
+        let started = event.mask & libc::FAN_ACCESS != 0
+            && names::is_video(event.path)
+            && !self.active.contains_key(&key);
         let closed = event.mask & libc::FAN_CLOSE != 0;
-        if closed {
-            self.active.remove(&key);
+        if closed && self.active.remove(&key).is_some() {
+            self.changed = true;
         }
         if (event.mask & libc::FAN_OPEN != 0 || started)
             && let Some(file) = event.file
@@ -118,9 +127,10 @@ impl Playback {
             if started {
                 catalog.record_start(&drive.serial, habit::LocalTime::from_unix(now)?)?;
                 if !closed {
-                    self.active.insert(key);
+                    self.active.insert(key, drive.serial.clone());
+                    self.changed = true;
                 }
-                if let Some(release) = episode
+                if let Some(release) = names::parse(event.path)
                     && let Some((state, worker)) = &mut self.player
                 {
                     let job = state.started(
@@ -177,7 +187,8 @@ mod tests {
         let state_file = dir.path().join("player.json");
         let (send, receive) = mpsc::sync_channel(1);
         let mut player = Playback {
-            active: HashSet::new(),
+            active: HashMap::new(),
+            changed: false,
             player: Some((binge::PlayerState::load(&state_file)?, send)),
         };
         let mut event = |mask, now| {

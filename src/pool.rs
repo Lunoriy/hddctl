@@ -1,16 +1,18 @@
 mod linux;
 
+pub(crate) use linux::lock_scrub;
 pub use linux::{LinuxHost, lock_apply, lock_watch};
 
 use crate::devices::{Block, Mount};
 use anyhow::{Context, Result, bail, ensure};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fmt::{self, Display, Formatter};
 use std::fs;
 use std::path::{Path, PathBuf};
 
 mod shelf;
+pub(crate) use shelf::plan_wake;
 pub use shelf::{shelve, wake_drive, wake_show};
 
 pub const CREATE_POLICY: &str = "epmfs";
@@ -30,10 +32,16 @@ pub struct Pool {
     #[serde(default = "default_playback_state")]
     pub playback_state: PathBuf,
     #[serde(default)]
+    pub ntfy_topic: Option<String>,
+    #[serde(default = "default_intake_mount_root")]
+    pub intake_mount_root: PathBuf,
+    #[serde(default)]
+    pub scrub: crate::scrub::Settings,
+    #[serde(default)]
     pub drives: Vec<Drive>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Drive {
     pub name: String,
@@ -43,6 +51,10 @@ pub struct Drive {
     pub prepare: bool,
     #[serde(default = "default_timeout")]
     pub idle_timeout: u8,
+}
+
+fn default_intake_mount_root() -> PathBuf {
+    "/mnt/hddctl".into()
 }
 
 fn default_catalog() -> PathBuf {
@@ -57,14 +69,18 @@ fn default_playback_state() -> PathBuf {
     "playback-state.json".into()
 }
 
-fn default_timeout() -> u8 {
+pub(crate) fn default_timeout() -> u8 {
     120
 }
 
 impl Pool {
     pub fn load(path: &Path) -> Result<Self> {
         let file = fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
-        let mut pool: Self = toml::from_str(&file)?;
+        Self::from_text(path, &file)
+    }
+
+    pub(crate) fn from_text(path: &Path, file: &str) -> Result<Self> {
+        let mut pool: Self = toml::from_str(file)?;
         pool.validate()?;
         let directory = path.parent().unwrap_or_else(|| Path::new(""));
         pool.catalog = directory.join(pool.catalog);
@@ -76,7 +92,8 @@ impl Pool {
         Ok(pool)
     }
 
-    fn validate(&self) -> Result<()> {
+    pub(crate) fn validate(&self) -> Result<()> {
+        self.scrub.validate()?;
         let mut names = HashSet::new();
         let mut serials = HashSet::new();
         let mut paths = vec![self.merged.as_path()];
@@ -464,6 +481,16 @@ fn merge_change(pool: &Pool, actual: &Option<Merge>, desired: &Merge) -> Option<
 
 impl Plan {
     pub fn apply(self, pool: &Pool, host: &mut impl Host, confirmations: &[String]) -> Result<()> {
+        self.apply_checked(pool, host, confirmations, |_, _| Ok(()))
+    }
+
+    pub(crate) fn apply_checked<H: Host>(
+        self,
+        pool: &Pool,
+        host: &mut H,
+        confirmations: &[String],
+        mut check: impl FnMut(&H, &Action) -> Result<()>,
+    ) -> Result<()> {
         ensure!(self.blockers.is_empty(), "plan is blocked");
         let mut required = HashSet::new();
         for action in &self.actions {
@@ -542,6 +569,7 @@ impl Plan {
                     );
                 }
             }
+            check(host, action)?;
             host.run(action).with_context(|| action.to_string())?;
         }
         Ok(())

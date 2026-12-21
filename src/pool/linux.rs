@@ -131,6 +131,10 @@ pub fn lock_apply() -> Result<File> {
     lock_file("/run/lock/hddctl.lock")
 }
 
+pub(crate) fn lock_scrub() -> Result<File> {
+    lock_file("/run/lock/hddctl-scrub.lock")
+}
+
 pub fn lock_watch() -> Result<File> {
     lock_file("/run/lock/hddctl-watch.lock")
 }

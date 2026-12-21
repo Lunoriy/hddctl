@@ -69,9 +69,18 @@ pub struct Release {
     pub crc32: Option<u32>,
 }
 
+pub(crate) fn is_video(path: &Path) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| {
+            ["mkv", "mp4", "webm", "avi", "m4v", "ts", "mov", "ogm"]
+                .iter()
+                .any(|kind| extension.eq_ignore_ascii_case(kind))
+        })
+}
+
 pub fn parse(path: &Path) -> Option<Release> {
-    let extension = path.extension()?.to_str()?.to_ascii_lowercase();
-    if !["mkv", "mp4", "webm", "avi", "m4v", "ts", "mov", "ogm"].contains(&extension.as_str()) {
+    if !is_video(path) {
         return None;
     }
     let stem = path.file_stem()?.to_str()?;

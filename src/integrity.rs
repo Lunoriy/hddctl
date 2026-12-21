@@ -1,13 +1,12 @@
 use crate::catalog::Snapshot;
-use crate::devices::{Linux, open_beneath};
+use crate::devices::{Linux, open_beneath, open_mounted};
 use crate::names::crc32_tag;
 use crate::pool::{Drive, Pool, mounted_drive};
 use crate::report::path_text;
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use serde::Serialize;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Write};
-use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
 
@@ -64,19 +63,7 @@ pub fn check_pool(snapshot: &Snapshot, pool: &Pool) -> Result<Vec<Check>> {
         let Some(mount) = mounted_drive(drive, &disks, &mounts)? else {
             return Ok(None);
         };
-        let root = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
-            .open(&drive.mount)?;
-        let info = fs::read_to_string(format!("/proc/self/fdinfo/{}", root.as_raw_fd()))?;
-        let id = info
-            .lines()
-            .find_map(|line| line.strip_prefix("mnt_id:"))
-            .context("mount identity missing from fdinfo")?
-            .trim()
-            .parse::<u64>()?;
-        ensure!(id == mount.id, "mount changed for {}", drive.name);
-        Ok(Some(root))
+        Ok(Some(open_mounted(mount)?))
     }))
 }
 
@@ -221,6 +208,7 @@ pub fn write_checks(checks: &[Check], mut output: impl Write) -> io::Result<()> 
 mod tests {
     use super::*;
     use crate::catalog::Catalog;
+    use std::fs;
 
     #[test]
     fn compares_crcs_from_filenames_to_real_file_bytes() -> Result<()> {

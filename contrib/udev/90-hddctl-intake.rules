@@ -1,0 +1,1 @@
+ACTION=="add", SUBSYSTEM=="block", ENV{DEVTYPE}=="disk", KERNEL=="sd*", ENV{ID_SERIAL_SHORT}=="?*", TAG+="systemd", ENV{SYSTEMD_WANTS}+="hddctl-intake@%k.service"

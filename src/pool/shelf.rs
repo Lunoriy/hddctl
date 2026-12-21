@@ -28,6 +28,12 @@ pub fn wake_show<'a>(
 }
 
 pub fn wake_drive(pool: &Pool, host: &mut impl Host, drive: &Drive) -> Result<bool> {
+    let (plan, mounted) = plan_wake(pool, host, drive)?;
+    plan.apply(pool, host, &[])?;
+    Ok(mounted)
+}
+
+pub(crate) fn plan_wake(pool: &Pool, host: &impl Host, drive: &Drive) -> Result<(Plan, bool)> {
     let disks = host.disks()?;
     let mounts = host.mounts()?;
     let disk = matching_disk(drive, &disks)?.context("disk is missing")?;
@@ -47,6 +53,11 @@ pub fn wake_drive(pool: &Pool, host: &mut impl Host, drive: &Drive) -> Result<bo
             actions.push(Action::Mount(block.clone(), drive.mount.clone()));
             true
         }
+        State::NeedsFormat(block) => {
+            actions.push(Action::Format(block.clone()));
+            actions.push(Action::Mount(block.clone(), drive.mount.clone()));
+            true
+        }
         State::Blocked(message) => bail!("{}: {message}", drive.name),
         _ => bail!("{} has no mountable ext4 volume", drive.name),
     };
@@ -56,16 +67,17 @@ pub fn wake_drive(pool: &Pool, host: &mut impl Host, drive: &Drive) -> Result<bo
     if mounted {
         actions.push(Action::Idle(disk.clone(), drive.idle_timeout));
     }
-    Plan {
-        drives: Vec::new(),
-        actual_merge: actual,
-        desired_merge: desired,
-        merge_target: pool.merged.clone(),
-        blockers: Vec::new(),
-        actions,
-    }
-    .apply(pool, host, &[])?;
-    Ok(mounted)
+    Ok((
+        Plan {
+            drives: Vec::new(),
+            actual_merge: actual,
+            desired_merge: desired,
+            merge_target: pool.merged.clone(),
+            blockers: Vec::new(),
+            actions,
+        },
+        mounted,
+    ))
 }
 
 pub fn shelve(pool: &Pool, host: &mut impl Host, drive: &Drive) -> Result<bool> {

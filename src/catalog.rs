@@ -1,3 +1,8 @@
+mod safety;
+mod search;
+pub(crate) use safety::{Progress, VerificationFile};
+pub use search::{find, shelf_list};
+
 use crate::names::{self, Episode, MAX_EPISODE};
 use crate::playback::habit::{LocalTime, Sample};
 use crate::pool::{Drive, Pool};
@@ -49,6 +54,35 @@ const SCHEMA: &str = "
         episodes INTEGER NOT NULL,
         PRIMARY KEY (show_key, season)
     );
+";
+
+const SAFETY_SCHEMA: &str = "
+    ALTER TABLE files ADD COLUMN filename_key TEXT;
+    ALTER TABLE files ADD COLUMN release_group TEXT;
+    ALTER TABLE files ADD COLUMN group_key TEXT;
+    CREATE TABLE file_hashes (
+        serial TEXT NOT NULL,
+        path BLOB NOT NULL,
+        digest TEXT NOT NULL,
+        PRIMARY KEY (serial, path)
+    );
+    CREATE TABLE intake_requests (
+        serial TEXT PRIMARY KEY,
+        identity TEXT NOT NULL,
+        noticed INTEGER NOT NULL
+    );
+    CREATE TABLE scrub_progress (
+        serial TEXT PRIMARY KEY,
+        started INTEGER NOT NULL,
+        last_path BLOB,
+        processed INTEGER NOT NULL,
+        finished INTEGER NOT NULL
+    );
+    CREATE TABLE playback_monitor (
+        singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+        heartbeat INTEGER NOT NULL
+    );
+    CREATE TABLE playing_disks (serial TEXT PRIMARY KEY);
 ";
 
 pub struct Catalog(Connection);
@@ -282,8 +316,8 @@ impl Catalog {
         let mut count = 0;
         {
             let mut insert = tx.prepare(
-                "INSERT INTO files (serial, path, show, episode, size, mtime, mtime_nsec, show_key, season)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                "INSERT INTO files (serial, path, show, episode, size, mtime, mtime_nsec, show_key, season, filename_key, release_group, group_key)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
             )?;
             for entry in WalkDir::new(root)
                 .follow_links(false)
@@ -297,6 +331,7 @@ impl Catalog {
                 let metadata = entry.metadata()?;
                 let release = names::parse(entry.path());
                 let release = release.as_ref();
+                let group = release.and_then(|release| release.group.as_deref());
                 insert.execute(params![
                     drive.serial,
                     path,
@@ -306,12 +341,21 @@ impl Catalog {
                     metadata.mtime(),
                     metadata.mtime_nsec(),
                     release.map(|release| names::show_key(&release.show)),
-                    release.map(|release| release.season)
+                    release.map(|release| release.season),
+                    filename_key(entry.path()),
+                    group,
+                    group.map(names::show_key),
                 ])?;
                 count += 1;
             }
         }
         validate_mount()?;
+        tx.execute(
+            "DELETE FROM file_hashes WHERE serial = ?1 AND NOT EXISTS (
+                 SELECT 1 FROM files WHERE files.serial = file_hashes.serial AND files.path = file_hashes.path
+             )",
+            [&drive.serial],
+        )?;
         tx.execute(
             "INSERT OR IGNORE INTO scans (serial) VALUES (?1)",
             [&drive.serial],
@@ -321,12 +365,19 @@ impl Catalog {
     }
 }
 
+fn filename_key(path: &Path) -> String {
+    path.file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .to_lowercase()
+}
+
 fn path_from(bytes: Vec<u8>) -> PathBuf {
     std::ffi::OsString::from_vec(bytes).into()
 }
 
 fn migrate(db: &mut Connection) -> Result<()> {
-    const VERSION: u32 = 1;
+    const VERSION: u32 = 2;
     let version: u32 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
     ensure!(
         version <= VERSION,
@@ -348,6 +399,10 @@ fn migrate(db: &mut Connection) -> Result<()> {
              ALTER TABLE files ADD COLUMN season INTEGER;
              DROP INDEX IF EXISTS file_episodes;",
         )?;
+        tx.execute_batch("CREATE INDEX file_anime ON files (show_key, season, episode, serial) WHERE show_key IS NOT NULL;")?;
+    }
+    if version < 2 {
+        tx.execute_batch(SAFETY_SCHEMA)?;
         let mut after = i64::MIN;
         loop {
             let rows = {
@@ -364,22 +419,27 @@ fn migrate(db: &mut Connection) -> Result<()> {
                 break;
             }
             let mut update = tx.prepare(
-                "UPDATE files SET show = ?1, episode = ?2, show_key = ?3, season = ?4 WHERE rowid = ?5",
+                "UPDATE files SET show = ?1, episode = ?2, show_key = ?3, season = ?4,
+                 filename_key = ?5, release_group = ?6, group_key = ?7 WHERE rowid = ?8",
             )?;
             for (id, path) in rows {
-                let release = names::parse(&path_from(path));
+                let path = path_from(path);
+                let release = names::parse(&path);
                 let release = release.as_ref();
+                let group = release.and_then(|release| release.group.as_deref());
                 update.execute(params![
                     release.map(|release| release.show.as_str()),
                     release.map(|release| release.episode.as_str()),
                     release.map(|release| names::show_key(&release.show)),
                     release.map(|release| release.season),
+                    filename_key(&path),
+                    group,
+                    group.map(names::show_key),
                     id,
                 ])?;
                 after = id;
             }
         }
-        tx.execute_batch("CREATE INDEX file_anime ON files (show_key, season, episode, serial) WHERE show_key IS NOT NULL;")?;
         tx.pragma_update(None, "user_version", VERSION)?;
     }
     tx.commit()?;

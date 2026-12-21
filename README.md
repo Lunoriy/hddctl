@@ -13,3 +13,7 @@ Enable `binge_cache` to advise read-ahead for the next two episodes on already a
 `dupes`, `gaps`, and `lose` support `--json`. Episode numbers without a season use season 1. Set an expected count with `set-count` and use `--season` for another season. Loss reports save a dated re-download list beside the catalog. A separate encode can keep an episode available while its lost release still needs re-downloading. File copies match by cataloged size and a shared path, anime filename, or CRC32 tag.
 
 `crc check` compares a file with its filename tag. `crc check --all` checks tagged catalog entries and reports unmounted disks.
+
+For disk intake, install the rule from `contrib/udev/` in `/etc/udev/rules.d/` and the service in `/etc/systemd/system/`. The service uses `/usr/local/bin/hddctl` and `/etc/hddctl/pool.toml`. Set `ntfy_topic` to enable approval notifications. Approve an arrival locally with the `intake confirm` command from its notification. Confirmed drives are saved in `pool.toml`.
+
+`scan` establishes BLAKE3 baselines. `verify` compares file bytes with the catalog and `user.hddctl.blake3`. Run `scrub` alongside `watch` to spread checks on active, mounted disks over the configured cycle. `find` and `shelf list` read the local catalog with disks unmounted.

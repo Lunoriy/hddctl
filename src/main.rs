@@ -5,7 +5,7 @@ use hddctl::devices::Linux;
 use hddctl::playback::{self, unix_now};
 use hddctl::pool::{self, LinuxHost, Pool, mounted_drive};
 use hddctl::tui;
-use hddctl::{integrity, report};
+use hddctl::{catalog, intake, integrity, report, scrub, verify};
 use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -71,6 +71,33 @@ enum Command {
         #[command(subcommand)]
         command: CrcCommand,
     },
+    /// Verify cataloged files against their BLAKE3 hashes.
+    Verify {
+        #[arg(required_unless_present_any = ["disk", "all"], conflicts_with_all = ["disk", "all"])]
+        path: Option<PathBuf>,
+        #[arg(long, conflicts_with = "all")]
+        disk: Option<String>,
+        #[arg(long)]
+        all: bool,
+    },
+    /// Scrub active drives at idle I/O priority alongside hddctl watch.
+    Scrub {
+        /// Run one bounded pass and exit.
+        #[arg(long)]
+        once: bool,
+    },
+    /// Search titles, filenames, and release groups in the local catalog.
+    Find { text: String },
+    /// Inspect the cold shelf.
+    Shelf {
+        #[command(subcommand)]
+        command: ShelfCommand,
+    },
+    /// Receive disk arrivals and approve notified disks.
+    Intake {
+        #[command(subcommand)]
+        command: IntakeCommand,
+    },
     /// Mount one disk that holds the specified show.
     Wake { show: String },
     /// Remove a disk from the merged view and unmount it by request.
@@ -93,6 +120,20 @@ enum CrcCommand {
         #[arg(long)]
         json: bool,
     },
+}
+
+#[derive(Subcommand)]
+enum ShelfCommand {
+    /// List shelved drives and their cataloged sizes.
+    List,
+}
+
+#[derive(Subcommand)]
+enum IntakeCommand {
+    /// Handle a device arrival. With no device argument, read a udev event as JSON on stdin.
+    Event { device: Option<PathBuf> },
+    /// Approve the current notified disk with this serial.
+    Confirm { serial: String },
 }
 
 fn main() -> Result<ExitCode> {
@@ -143,6 +184,14 @@ fn main() -> Result<ExitCode> {
                 Ok(())
             })?;
             println!("Cataloged {count} files on {}.", drive.name);
+            if !verify::run(
+                &config,
+                verify::Selection::Disk(drive.name.clone()),
+                true,
+                io::stdout().lock(),
+            )? {
+                return Ok(ExitCode::FAILURE);
+            }
         }
         Command::Lose { drive, json } => {
             let drive = config.drive(&drive)?;
@@ -190,6 +239,29 @@ fn main() -> Result<ExitCode> {
             let snapshot = Catalog::open_read_only(&config.catalog)?.snapshot()?;
             return write_crc(&integrity::check_pool(&snapshot, &config)?, json);
         }
+        Command::Verify { path, disk, .. } => {
+            let selection = if let Some(path) = path {
+                verify::Selection::Path(path)
+            } else if let Some(disk) = disk {
+                verify::Selection::Disk(disk)
+            } else {
+                verify::Selection::All
+            };
+            if !verify::run(&config, selection, false, io::stdout().lock())? {
+                return Ok(ExitCode::FAILURE);
+            }
+        }
+        Command::Scrub { once } => scrub::run(&config, once)?,
+        Command::Find { text } => catalog::find(&config, &text, io::stdout().lock())?,
+        Command::Shelf {
+            command: ShelfCommand::List,
+        } => {
+            catalog::shelf_list(&config, io::stdout().lock())?;
+        }
+        Command::Intake { command } => match command {
+            IntakeCommand::Event { device } => intake::event(&cli.config, device)?,
+            IntakeCommand::Confirm { serial } => intake::confirm(&cli.config, &serial)?,
+        },
         Command::Wake { show } => {
             let _lock = pool::lock_apply()?;
             let catalog = Catalog::open_write(&config.catalog)?;
