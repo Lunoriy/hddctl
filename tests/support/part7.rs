@@ -95,7 +95,17 @@ fn wait_pool_mounted(cleanup: &mut FuseCleanup<'_>, merged: &Path) -> Result<boo
 }
 
 fn stop_pool_mount(cleanup: &mut FuseCleanup<'_>, merged: &Path) -> Result<()> {
-    command_ok(Command::new("umount").arg(merged))?;
+    let mut last = String::new();
+    for _ in 0..40 {
+        let output = Command::new("umount").arg(merged).output()?;
+        if output.status.success() {
+            last.clear();
+            break;
+        }
+        last = output_text(&output);
+        sleep(Duration::from_millis(50));
+    }
+    ensure!(last.is_empty(), "umount {} failed: {last}", merged.display());
     cleanup.mounted = false;
     let mut child = cleanup.child.take().unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -231,6 +241,7 @@ fn fuse_pool_serves_union_writes_most_free_updates_in_place_and_streams_large_fi
     ensure!(metadata.file_type().is_symlink(), "view link is not a symlink");
     assert_eq!(fs::read_link(&link)?, merged.join("anime").join(FRIEREN));
     assert_eq!(fs::read(&link)?, b"episode one");
+    drop(stream);
 
     stop_pool_mount(&mut cleanup, &merged)?;
     mount1.unmount()?;
@@ -296,7 +307,13 @@ fn fuse_pool_read_only_mount_rejects_writes() -> Result<()> {
         Linux::default()
             .mounts()?
             .iter()
-            .any(|entry| entry.target == merged && entry.filesystem == "fuse.hddctl-pool" && !entry.writable),
+            .any(|entry| {
+                entry.target == merged
+                    && (entry.filesystem == "fuse.hddctl-pool"
+                        || (entry.filesystem == "fuse"
+                            && entry.source == Path::new("hddctl-pool")))
+                    && !entry.writable
+            }),
         "pool was not mounted read-only"
     );
     assert_eq!(fs::read(merged.join("readable.mkv"))?, b"read only bytes");
