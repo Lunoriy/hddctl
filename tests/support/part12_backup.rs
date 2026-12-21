@@ -57,17 +57,18 @@ fn scan_and_rescan_write_catalog_snapshots_and_skip_sleeping_disk() -> Result<()
     let bin = root.join("bin");
     fs::create_dir(&bin)?;
     let hdparm_log = root.join("hdparm.log");
-    write_script(
-        &bin.join("hdparm"),
-        &format!(
-            "printf '%s\\n' \"$*\" >> '{}'\nif [ \"$1\" = '-C' ]; then printf ' drive state is: active/idle\\n'; fi\nexit 0",
-            hdparm_log.display()
-        ),
-    )?;
     let number1 = loop_major_minor(&dev1.path)?;
     let number2 = loop_major_minor(&dev2.path)?;
     let _state1 = fake_runtime(&root, &number1, "active")?;
     let state2 = fake_runtime(&root, &number2, "active")?;
+    write_script(
+        &bin.join("hdparm"),
+        &format!(
+            "printf '%s\\n' \"$*\" >> '{}'\nif [ \"$1\" = '-C' ]; then printf 'active\\n' > '{}'; printf ' drive state is: active/idle\\n'; fi\nexit 0",
+            hdparm_log.display(),
+            state2.display()
+        ),
+    )?;
     let run = |args: &[&str]| -> Result<Output> {
         Ok(hddctl_command(&root)
             .args(args)
