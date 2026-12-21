@@ -18,6 +18,7 @@
 | `scrub` | Check file hashes over the configured cycle with low I/O priority. `--once` runs one pass; `--status` prints the current state. |
 | `find TEXT` | Search titles, filenames, and release groups in the catalog. |
 | `audit` | Report anime library findings by show from the catalog. All checks run by default. Use any combination of `--missing`, `--duplicates`, `--broken`, `--upgrades`, and `--storage` to select checks. |
+| `anilist sync [--apply]` | Look up cataloged shows on AniList and fill expected episode counts. Dry-run by default. |
 | `migrate` | Print a dry-run plan to move a mergerfs pool to the built-in pool. `--branches PATH,PATH` overrides the branch list read from `/proc/mounts`; `--json` writes JSON. `--apply --yes` moves shows one at a time through branch paths. `--resume` continues from the journal; `--rollback` restores recorded moves. |
 | `health` | Check SMART trends and send alerts to the configured ntfy topic. |
 | `wrapped` | Summarize a UTC year of reads, opens, binges, and unused shows. |
@@ -25,6 +26,14 @@
 | `tui` | Open the dashboard. |
 
 Also available: `scan`, `verify`, `dupes`, `gaps`, `set-count`, `crc check`, `shelf list`, `wake SHOW`, `shelve DRIVE`, `fans`, `temp`, `temp --hottest`.
+
+## AniList expected counts
+
+`hddctl anilist sync` queries the AniList GraphQL API by show title and fills `expected_counts` per show and season. `hddctl gaps` and `hddctl audit --missing` use these counts to report missing episodes through the expected count.
+
+It is a dry run by default and prints what it would set; `--apply` writes the catalog. A count set with `hddctl set-count` is marked manual and always wins. Later syncs refresh rows that came from AniList. OVA, special, and unknown or zero episode counts are skipped and reported.
+
+Responses are cached in `<catalog>.anilist-cache.json` so repeat runs do not query the API again. Requests are rate limited to stay under the AniList limit, with a short timeout and a few retries. Set `HDDCTL_ANILIST_URL` to use a different GraphQL endpoint and `HDDCTL_ANILIST_CACHE` to change the cache path.
 
 ## Catalog backup and recovery
 

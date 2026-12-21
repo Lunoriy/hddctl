@@ -39,6 +39,10 @@ A FUSE mount does not forward inotify events for changes made on the underlying 
 
 The limit applies to changes made outside the pool, such as a manual copy onto a mounted disk. Changes made through the pool mount do generate inotify events. Use a periodic Jellyfin library scan, or trigger `/Library/Refresh`, when files are changed on a branch path.
 
+## AniList counts
+
+`hddctl anilist sync` fills expected episode counts from AniList; `hddctl gaps` and `hddctl audit --missing` use manual `set-count` values and synced counts together. A manual count always wins over a synced count.
+
 ## Passthrough
 
 FUSE passthrough needs kernel 6.9 or newer. When the kernel does not offer it, the pool uses userspace I/O and the compatibility rules above stay the same.

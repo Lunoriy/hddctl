@@ -65,6 +65,7 @@ const SCHEMA: &str = "
         show TEXT NOT NULL,
         season INTEGER NOT NULL,
         episodes INTEGER NOT NULL,
+        source TEXT NOT NULL DEFAULT 'manual',
         PRIMARY KEY (show_key, season)
     );
 ";
@@ -554,11 +555,101 @@ impl Catalog {
             "episode count must be between 1 and {MAX_EPISODE}"
         );
         self.0.execute(
-            "INSERT INTO expected_counts (show_key, show, season, episodes) VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT(show_key, season) DO UPDATE SET show = excluded.show, episodes = excluded.episodes",
+            "INSERT INTO expected_counts (show_key, show, season, episodes, source) VALUES (?1, ?2, ?3, ?4, 'manual')
+             ON CONFLICT(show_key, season) DO UPDATE SET show = excluded.show, episodes = excluded.episodes, source = 'manual'",
             params![key, show, season, episodes],
         )?;
         Ok(())
+    }
+
+    pub fn catalog_shows(&self) -> Result<Vec<CatalogShow>> {
+        let mut query = self.0.prepare(
+            "SELECT DISTINCT show_key, show, season FROM files
+             WHERE show_key IS NOT NULL AND season IS NOT NULL
+             ORDER BY show_key, show, season",
+        )?;
+        let mut shows: BTreeMap<String, CatalogShow> = BTreeMap::new();
+        let rows = query.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, u32>(2)?,
+            ))
+        })?;
+        for row in rows {
+            let (key, show, season) = row?;
+            if key.is_empty() {
+                continue;
+            }
+            let entry = shows.entry(key.clone()).or_insert_with(|| CatalogShow {
+                key,
+                show,
+                seasons: Vec::new(),
+            });
+            if !entry.seasons.contains(&season) {
+                entry.seasons.push(season);
+            }
+        }
+        Ok(shows.into_values().collect())
+    }
+
+    pub fn count_entries(&self) -> Result<Vec<CountEntry>> {
+        let has_table: bool = self.0.query_row(
+            "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE name = 'expected_counts')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !has_table {
+            return Ok(Vec::new());
+        }
+        let has_source: bool = self.0.query_row(
+            "SELECT EXISTS (SELECT 1 FROM pragma_table_info('expected_counts') WHERE name = 'source')",
+            [],
+            |row| row.get(0),
+        )?;
+        let sql = if has_source {
+            "SELECT show_key, show, season, episodes, source FROM expected_counts"
+        } else {
+            "SELECT show_key, show, season, episodes, 'manual' FROM expected_counts"
+        };
+        let mut query = self.0.prepare(sql)?;
+        Ok(query
+            .query_map([], |row| {
+                let source: String = row.get(4)?;
+                Ok(CountEntry {
+                    show_key: row.get(0)?,
+                    show: row.get(1)?,
+                    season: row.get(2)?,
+                    episodes: row.get(3)?,
+                    source: if source == "anilist" {
+                        CountSource::Anilist
+                    } else {
+                        CountSource::Manual
+                    },
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn set_anilist_count(&self, show: &str, season: u32, episodes: u32) -> Result<bool> {
+        let show = show.trim();
+        let key = names::show_key(show);
+        ensure!(
+            !key.is_empty() && !show.chars().any(char::is_control),
+            "provide a show title"
+        );
+        ensure!(season <= 999, "season must be between 0 and 999");
+        ensure!(
+            (1..=MAX_EPISODE).contains(&episodes),
+            "episode count must be between 1 and {MAX_EPISODE}"
+        );
+        let changed = self.0.execute(
+            "INSERT INTO expected_counts (show_key, show, season, episodes, source) VALUES (?1, ?2, ?3, ?4, 'anilist')
+             ON CONFLICT(show_key, season) DO UPDATE SET show = excluded.show, episodes = excluded.episodes, source = 'anilist'
+             WHERE expected_counts.source != 'manual'",
+            params![key, show, season, episodes],
+        )?;
+        Ok(changed > 0)
     }
 
     pub fn snapshot(&self) -> Result<Snapshot> {
@@ -644,8 +735,36 @@ impl Catalog {
                 })?
                 .collect::<rusqlite::Result<_>>()?
         };
+        let counts = {
+            let has_counts: bool = tx.query_row(
+                "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE name = 'expected_counts')",
+                [],
+                |row| row.get(0),
+            )?;
+            if has_counts {
+                let mut query = tx.prepare(
+                    "SELECT show_key, show, season, episodes FROM expected_counts",
+                )?;
+                query
+                    .query_map([], |row| {
+                        Ok(AuditCount {
+                            show_key: row.get(0)?,
+                            show: row.get(1)?,
+                            season: row.get(2)?,
+                            episodes: row.get(3)?,
+                        })
+                    })?
+                    .collect::<rusqlite::Result<_>>()?
+            } else {
+                Vec::new()
+            }
+        };
         tx.commit()?;
-        Ok(AuditInventory { files, scanned })
+        Ok(AuditInventory {
+            files,
+            scanned,
+            counts,
+        })
     }
 
     pub(crate) fn record_start(
@@ -967,7 +1086,7 @@ fn has_column(tx: &rusqlite::Transaction<'_>, table: &str, column: &str) -> Resu
 }
 
 fn migrate(db: &mut Connection) -> Result<()> {
-    const VERSION: u32 = 9;
+    const VERSION: u32 = 10;
     let version: u32 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
     ensure!(
         version <= VERSION,
@@ -1076,6 +1195,18 @@ fn migrate(db: &mut Connection) -> Result<()> {
     if version < 9 && !has_column(&tx, "nodes", "inode")? {
         tx.execute_batch("ALTER TABLE nodes ADD COLUMN inode INTEGER NOT NULL DEFAULT 0;")?;
     }
+    if version < 10 {
+        let has_counts: bool = tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE name = 'expected_counts')",
+            [],
+            |row| row.get(0),
+        )?;
+        if has_counts && !has_column(&tx, "expected_counts", "source")? {
+            tx.execute_batch(
+                "ALTER TABLE expected_counts ADD COLUMN source TEXT NOT NULL DEFAULT 'manual';",
+            )?;
+        }
+    }
     tx.pragma_update(None, "user_version", VERSION)?;
     tx.commit()?;
     Ok(())
@@ -1098,6 +1229,34 @@ pub(crate) struct AuditFile {
 pub(crate) struct AuditInventory {
     pub files: Vec<AuditFile>,
     pub scanned: HashSet<String>,
+    pub counts: Vec<AuditCount>,
+}
+
+pub(crate) struct AuditCount {
+    pub show_key: String,
+    pub show: String,
+    pub season: u32,
+    pub episodes: u32,
+}
+
+pub struct CatalogShow {
+    pub key: String,
+    pub show: String,
+    pub seasons: Vec<u32>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CountSource {
+    Manual,
+    Anilist,
+}
+
+pub struct CountEntry {
+    pub show_key: String,
+    pub show: String,
+    pub season: u32,
+    pub episodes: u32,
+    pub source: CountSource,
 }
 
 pub struct ExpectedCount {

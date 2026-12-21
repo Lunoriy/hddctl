@@ -1,4 +1,5 @@
 mod activity;
+pub mod anilist;
 pub mod audit;
 pub mod backup;
 mod branch_health;
