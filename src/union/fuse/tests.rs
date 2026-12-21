@@ -30,10 +30,7 @@ impl FakeSysfs {
                 let show = if index < 2 { "Show" } else { "Other" };
                 fs::create_dir_all(mount.join("anime").join(show))?;
                 fs::write(
-                    mount
-                        .join("anime")
-                        .join(show)
-                        .join(format!("{name}.mkv")),
+                    mount.join("anime").join(show).join(format!("{name}.mkv")),
                     name,
                 )?;
             } else {

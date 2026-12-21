@@ -12,13 +12,13 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::Duration;
 
 const SECTOR_BYTES: u64 = 512;
-pub(crate) const HISTORY: usize = 90;
+pub const HISTORY: usize = 90;
 const LOG_INTERVAL: Duration = Duration::from_secs(60);
 pub(crate) const DISKSTATS: &str = "/proc/diskstats";
-pub(crate) const HEAT_INTERVAL: Duration = Duration::from_secs(2);
+pub const HEAT_INTERVAL: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct Bytes {
+pub struct Bytes {
     pub read: u64,
     pub written: u64,
 }
@@ -64,7 +64,7 @@ pub(crate) fn diskstats(path: &Path) -> Result<Counters> {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) enum Source {
+pub enum Source {
     Bpftrace,
     Diskstats,
     #[default]
@@ -82,12 +82,12 @@ impl Source {
 }
 
 #[derive(Clone, Default)]
-pub(crate) struct Heat {
+pub struct Heat {
     pub source: Source,
     pub history: HashMap<String, VecDeque<Option<Bytes>>>,
 }
 
-pub(crate) struct HeatSampler {
+pub struct HeatSampler {
     bpf: Option<bpf::Stream>,
     previous: Counters,
     heat: Heat,

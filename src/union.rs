@@ -51,9 +51,7 @@ impl Layout {
 
     pub fn branch_index(&self, name: &OsStr) -> Option<usize> {
         let name = name.to_str()?;
-        self.branches
-            .iter()
-            .position(|branch| branch.name == name)
+        self.branches.iter().position(|branch| branch.name == name)
     }
 
     pub fn is_branch_name(&self, name: &OsStr) -> bool {
@@ -282,11 +280,7 @@ mod tests {
         assert_eq!(hidden.map_existing(path, |_, _| false), None);
         assert!(hidden.hidden_root_name(Path::new("d1")));
         assert!(!hidden.hidden_root_name(Path::new("d1/episode.mkv")));
-        assert!(
-            hidden
-                .map_existing(Path::new("d1"), |_, _| true)
-                .is_none()
-        );
+        assert!(hidden.map_existing(Path::new("d1"), |_, _| true).is_none());
 
         let visible = layout(false);
         assert!(!visible.hidden_root_name(Path::new("d1")));

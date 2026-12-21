@@ -196,7 +196,10 @@ fn systemctl(args: &[&str]) -> Result<()> {
 
 fn quote_arg(path: &Path) -> String {
     let text = path.to_string_lossy();
-    if text.chars().all(|c| c.is_ascii_alphanumeric() || "/._-".contains(c)) {
+    if text
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || "/._-".contains(c))
+    {
         return text.into_owned();
     }
     let escaped = text
@@ -274,7 +277,9 @@ mod tests {
             rescan_hour: Some(3),
         });
         assert!(unit.contains("# [fuse] read_only = true"));
-        assert!(unit.contains("ExecStart=/usr/bin/hddctl --config \"/etc/hddctl/pool with space.toml\" mount"));
+        assert!(unit.contains(
+            "ExecStart=/usr/bin/hddctl --config \"/etc/hddctl/pool with space.toml\" mount"
+        ));
         assert!(unit.contains("ExecStop=/usr/bin/fusermount3 -u \"/srv/anime pool\""));
         let service = render_rescan_service(&UnitSpec {
             config: Path::new("/etc/hddctl/pool with space.toml"),
@@ -284,7 +289,9 @@ mod tests {
             read_only: true,
             rescan_hour: Some(3),
         });
-        assert!(service.contains("ExecStart=/usr/bin/hddctl --config \"/etc/hddctl/pool with space.toml\" catalog rescan"));
+        assert!(service.contains(
+            "ExecStart=/usr/bin/hddctl --config \"/etc/hddctl/pool with space.toml\" catalog rescan"
+        ));
         let timer = render_rescan_timer(3);
         assert!(timer.contains("OnCalendar=*-*-* 03:00:00"));
         assert!(timer.contains("Unit=hddctl-rescan.service"));

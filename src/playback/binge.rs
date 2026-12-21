@@ -187,6 +187,19 @@ fn complete_ready(
     });
 }
 
+/// Count completed episodes and bytes without creating or cleaning the cache.
+pub fn cache_usage(pool: &Pool) -> Result<(usize, u64)> {
+    let cache = Cache::locate(pool)?;
+    if !cache.dir.try_exists()? {
+        return Ok((0, 0));
+    }
+    cache.verify_dir()?;
+    let (total, entries) = cache.inventory(false)?;
+    Ok((entries.len(), total))
+}
+
+type CacheEntry = (SystemTime, u64, PathBuf);
+
 pub struct Cache {
     dir: PathBuf,
     limit: u64,
@@ -194,6 +207,21 @@ pub struct Cache {
 
 impl Cache {
     pub fn new(pool: &Pool) -> Result<Self> {
+        let cache = Self::locate(pool)?;
+        fs::create_dir_all(&cache.dir)?;
+        cache.verify_dir()?;
+        Ok(cache)
+    }
+
+    fn verify_dir(&self) -> Result<()> {
+        ensure!(
+            self.dir.canonicalize()? == self.dir,
+            "cache directory traverses a symlink"
+        );
+        Ok(())
+    }
+
+    fn locate(pool: &Pool) -> Result<Self> {
         let base = std::path::absolute(&pool.binge_cache_path)?;
         let outside_pool = |path: &Path| -> Result<()> {
             ensure!(
@@ -214,11 +242,6 @@ impl Cache {
         let resolved = ancestor.canonicalize()?.join(base.strip_prefix(ancestor)?);
         outside_pool(&resolved)?;
         let dir = resolved.join("hddctl-episodes");
-        fs::create_dir_all(&dir)?;
-        ensure!(
-            dir.canonicalize()? == dir,
-            "cache directory traverses a symlink"
-        );
         Ok(Self {
             dir,
             limit: pool.binge_cache_max_bytes,
@@ -286,7 +309,7 @@ impl Cache {
         Ok(lock)
     }
 
-    fn evict(&self, incoming: u64) -> Result<()> {
+    fn inventory(&self, clean: bool) -> Result<(u64, Vec<CacheEntry>)> {
         let mut entries = Vec::new();
         let mut total = 0_u64;
         for entry in fs::read_dir(&self.dir)? {
@@ -296,7 +319,7 @@ impl Cache {
             }
             let name = entry.file_name();
             let name = name.as_encoded_bytes();
-            if name.starts_with(b".copy-") {
+            if clean && name.starts_with(b".copy-") {
                 fs::remove_file(entry.path())?;
             }
             if name.len() == 72
@@ -309,6 +332,11 @@ impl Cache {
                 entries.push((last_used, metadata.len(), entry.path()));
             }
         }
+        Ok((total, entries))
+    }
+
+    fn evict(&self, incoming: u64) -> Result<()> {
+        let (mut total, mut entries) = self.inventory(true)?;
         entries.sort_unstable();
         let available = self.limit - incoming;
         for (_, size, path) in entries {

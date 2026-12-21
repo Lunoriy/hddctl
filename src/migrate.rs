@@ -16,12 +16,13 @@ use std::process::ExitCode;
 use walkdir::WalkDir;
 
 mod apply;
+pub use apply::status;
 
 pub const DEFAULT_MINFREESPACE: u64 = 4 * 1024 * 1024 * 1024;
 pub const DEFAULT_CREATE_POLICY: &str = "epmfs";
 pub const DEFAULT_JOURNAL: &str = "/var/lib/hddctl/migrate-journal.json";
 
-#[derive(Args)]
+#[derive(Args, Default)]
 pub struct Options {
     /// Print the plan without changing anything (default).
     #[arg(long, conflicts_with_all = ["apply", "resume", "rollback"])]
@@ -314,7 +315,14 @@ fn unescape_field(field: &[u8]) -> Vec<u8> {
     let mut decoded = Vec::with_capacity(field.len());
     let mut rest = field;
     while let Some((&byte, tail)) = rest.split_first() {
-        if let [b'\\', a @ b'0'..=b'3', b @ b'0'..=b'7', c @ b'0'..=b'7', remaining @ ..] = rest {
+        if let [
+            b'\\',
+            a @ b'0'..=b'3',
+            b @ b'0'..=b'7',
+            c @ b'0'..=b'7',
+            remaining @ ..,
+        ] = rest
+        {
             decoded.push((a - b'0') * 64 + (b - b'0') * 8 + (c - b'0'));
             rest = remaining;
         } else {
@@ -845,7 +853,10 @@ fn build_plan(input: &BuildInput<'_>) -> Result<MigrationPlan> {
     );
     let mergerfs = MergerfsPlan {
         mount: mergerfs_entry.map(|entry| entry.target.display().to_string()),
-        branches: branches.iter().map(|path| path.display().to_string()).collect(),
+        branches: branches
+            .iter()
+            .map(|path| path.display().to_string())
+            .collect(),
         create_policy: parsed.create_policy,
         minfreespace,
     };
@@ -1046,7 +1057,10 @@ fn format_optional(bytes: Option<u64>) -> String {
 }
 
 fn write_text(plan: &MigrationPlan, mut output: impl Write) -> Result<()> {
-    writeln!(output, "Migration plan (dry-run): no files, mounts, or config are changed")?;
+    writeln!(
+        output,
+        "Migration plan (dry-run): no files, mounts, or config are changed"
+    )?;
     writeln!(output, "Mergerfs:")?;
     writeln!(
         output,
@@ -1084,7 +1098,11 @@ fn write_text(plan: &MigrationPlan, mut output: impl Write) -> Result<()> {
         }
     }
     writeln!(output, "Placement (allocation = \"show\"):")?;
-    write_shows(&mut output, "Clean (already on one home disk)", &plan.placement.clean)?;
+    write_shows(
+        &mut output,
+        "Clean (already on one home disk)",
+        &plan.placement.clean,
+    )?;
     write_shows(
         &mut output,
         "Split across disks (needs a move)",

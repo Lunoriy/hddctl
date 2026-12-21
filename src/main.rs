@@ -516,9 +516,19 @@ mod selftest_cli_tests {
             &["hddctl", "selftest", "fuse", "--size-bytes", "4096"][..],
             &["hddctl", "selftest", "views"][..],
             &["hddctl", "selftest", "sampler"][..],
-            &["hddctl", "--config", "other.toml", "selftest", "--yes", "sleep-hold"][..],
+            &[
+                "hddctl",
+                "--config",
+                "other.toml",
+                "selftest",
+                "--yes",
+                "sleep-hold",
+            ][..],
         ] {
-            assert!(matches!(Cli::try_parse_from(args).unwrap().command, Command::Selftest(_)));
+            assert!(matches!(
+                Cli::try_parse_from(args).unwrap().command,
+                Command::Selftest(_)
+            ));
         }
         assert!(Cli::try_parse_from(["hddctl", "selftest", "fuse", "--size-bytes", "0"]).is_err());
         assert!(Cli::try_parse_from(["hddctl", "selftest", "unknown"]).is_err());

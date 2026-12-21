@@ -2,8 +2,8 @@ mod linux;
 
 #[cfg(feature = "fuse")]
 pub(crate) use linux::lock_apply_wait;
-pub(crate) use linux::{lock_scrub, verify_metadata, verify_node};
 pub use linux::{LinuxHost, lock_apply, lock_watch};
+pub(crate) use linux::{lock_scrub, verify_metadata, verify_node};
 
 use crate::devices::{Block, Mount};
 use crate::encryption;
@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 
 mod shelf;
 pub(crate) use shelf::plan_wake;
-pub use shelf::{shelve, wake_drive, wake_show};
+pub use shelf::{plan_wake_show, shelve, wake_drive, wake_show, wake_show_checked};
 
 pub const CREATE_POLICY: &str = "epmfs";
 
@@ -186,7 +186,7 @@ impl Pool {
         Self::from_text(path, &file)
     }
 
-    pub(crate) fn from_text(path: &Path, file: &str) -> Result<Self> {
+    pub fn from_text(path: &Path, file: &str) -> Result<Self> {
         let mut pool: Self = toml::from_str(file)?;
         pool.config_path = path.to_path_buf();
         let directory = path.parent().unwrap_or_else(|| Path::new(""));
@@ -302,6 +302,13 @@ impl Pool {
     }
 }
 
+/// Validate a full config and replace it only if the source still matches the editor.
+pub fn save_config(config: &Path, original: &str, updated: &str) -> Result<()> {
+    let path = config.canonicalize()?;
+    Pool::from_text(config, updated)?;
+    persist_config(&path, original, updated)
+}
+
 pub(crate) fn persist_config(config: &Path, original: &str, updated: &str) -> Result<()> {
     let metadata = fs::metadata(config)?;
     let parent = config
@@ -396,7 +403,7 @@ enum State {
     NeedsFormat(Block),
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 struct DrivePlan {
     name: String,
     serial: String,
@@ -406,13 +413,13 @@ struct DrivePlan {
     cold: bool,
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 enum PlanScope {
     Pool(HashSet<String>),
     Drive(String),
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct Plan {
     scope: PlanScope,
     pending_unlocks: Vec<String>,
@@ -614,8 +621,7 @@ pub fn merge_mount<'a>(path: &Path, mounts: &'a [Mount]) -> Result<Option<&'a Mo
             mount.root == Path::new("/")
                 && ((mount.is_mergerfs() && mount.writable)
                     || mount.filesystem == "fuse.hddctl-pool"
-                    || (mount.filesystem == "fuse"
-                        && mount.source == Path::new("hddctl-pool"))),
+                    || (mount.filesystem == "fuse" && mount.source == Path::new("hddctl-pool"))),
             "{} is occupied by a mount other than a mergerfs or hddctl pool root",
             path.display()
         );

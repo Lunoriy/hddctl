@@ -112,11 +112,15 @@ impl DoctorSystem for RealSystem {
 
     fn unit_config(&self) -> Option<PathBuf> {
         let unit = fs::read_to_string(crate::systemd::unit_path()).ok()?;
-        let start = unit.lines().find_map(|line| line.strip_prefix("ExecStart="))?;
+        let start = unit
+            .lines()
+            .find_map(|line| line.strip_prefix("ExecStart="))?;
         let mut words = start.split_whitespace();
         while let Some(word) = words.next() {
             if word == "--config" {
-                return words.next().map(|path| PathBuf::from(path.trim_matches('"')));
+                return words
+                    .next()
+                    .map(|path| PathBuf::from(path.trim_matches('"')));
             }
         }
         None
@@ -314,7 +318,10 @@ pub(crate) fn checks_with(
         );
         let mut level = Level::Ok;
         if mount.target != config.merged {
-            message.push_str(&format!(" (configured merged is {})", config.merged.display()));
+            message.push_str(&format!(
+                " (configured merged is {})",
+                config.merged.display()
+            ));
             level = Level::Warn;
         }
         if let Some(unit_config) = system.unit_config()
@@ -381,10 +388,7 @@ fn load_config(config_path: &Path, checks: &mut Vec<Check>) -> Option<Pool> {
                     "config {}: parse error at line {line}: {detail}",
                     config_path.display()
                 ),
-                None => format!(
-                    "config {}: invalid: {detail}",
-                    config_path.display()
-                ),
+                None => format!("config {}: invalid: {detail}", config_path.display()),
             };
             checks.push(Check::new(message, Level::Fail));
             None
@@ -436,7 +440,10 @@ fn mergerfs_checks(
         }
         Err(error) => {
             checks.push(Check::new(
-                format!("mergerfs unit: status unknown ({})", one_line(&error.to_string())),
+                format!(
+                    "mergerfs unit: status unknown ({})",
+                    one_line(&error.to_string())
+                ),
                 Level::Warn,
             ));
         }
@@ -530,7 +537,8 @@ fn spin_label(spin: Spin) -> &'static str {
 }
 
 fn absolute(path: &Path) -> PathBuf {
-    fs::canonicalize(path).unwrap_or_else(|_| std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf()))
+    fs::canonicalize(path)
+        .unwrap_or_else(|_| std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf()))
 }
 
 fn free_space(path: &Path) -> Option<u64> {
@@ -671,7 +679,10 @@ mod tests {
                 root.join("mnt3").display()
             ),
         )?;
-        let disks = vec![disk("sda", "8:0", 2_000_000_000_000), disk("sdb", "8:16", 4_000_000_000_000)];
+        let disks = vec![
+            disk("sda", "8:0", 2_000_000_000_000),
+            disk("sdb", "8:16", 4_000_000_000_000),
+        ];
         let linux = Linux::at(sys, mountinfo.clone(), hdparm);
         let mounts = linux.mounts()?;
         let system = FakeSystem { smart };
@@ -689,7 +700,10 @@ mod tests {
         assert!(rendered.contains("pool mount /srv/anime: active for config"));
         let calls = fs::read_to_string(&called)?;
         assert!(calls.contains("/dev/sda"), "{calls}");
-        assert!(!calls.contains("/dev/sdb"), "sleeping disk was passed to smartctl: {calls}");
+        assert!(
+            !calls.contains("/dev/sdb"),
+            "sleeping disk was passed to smartctl: {calls}"
+        );
         assert!(checks.iter().any(|check| check.level == Level::Fail));
         Ok(())
     }
@@ -703,18 +717,32 @@ mod tests {
             &config_path,
             "merged = \"/srv/anime\"\n[catalog]\nbroken = true\n",
         )?;
-        let linux = Linux::at(root.join("sys"), root.join("missing-mountinfo"), root.join("hdparm"));
+        let linux = Linux::at(
+            root.join("sys"),
+            root.join("missing-mountinfo"),
+            root.join("hdparm"),
+        );
         let system = FakeSystem {
             smart: root.join("smartctl"),
         };
-        let checks = checks_with(&config_path, &linux, Ok(Vec::new()), Ok(Vec::new()), &system);
+        let checks = checks_with(
+            &config_path,
+            &linux,
+            Ok(Vec::new()),
+            Ok(Vec::new()),
+            &system,
+        );
         let rendered = checks
             .iter()
             .map(|check| format!("{} {}", check.message, check.level.as_str()))
             .collect::<Vec<_>>()
             .join("\n");
         assert!(rendered.contains("parse error at line 2"), "{rendered}");
-        assert!(rendered.lines().all(|line| line.ends_with("ok") || line.ends_with("warn") || line.ends_with("fail")));
+        assert!(
+            rendered.lines().all(|line| line.ends_with("ok")
+                || line.ends_with("warn")
+                || line.ends_with("fail"))
+        );
 
         let missing = root.join("missing.toml");
         let checks = checks_with(&missing, &linux, Ok(Vec::new()), Ok(Vec::new()), &system);
@@ -775,19 +803,44 @@ mod tests {
                 Some(PathBuf::from("/etc/hddctl/other.toml"))
             }
         }
-        let linux = Linux::at(root.join("sys"), root.join("mountinfo"), root.join("hdparm"));
-        let checks = checks_with(&config_path, &linux, Ok(Vec::new()), Ok(mounts), &BusySystem);
+        let linux = Linux::at(
+            root.join("sys"),
+            root.join("mountinfo"),
+            root.join("hdparm"),
+        );
+        let checks = checks_with(
+            &config_path,
+            &linux,
+            Ok(Vec::new()),
+            Ok(mounts),
+            &BusySystem,
+        );
         let rendered = checks
             .iter()
             .map(|check| format!("{} {}", check.message, check.level.as_str()))
             .collect::<Vec<_>>()
             .join("\n");
         assert!(rendered.contains("mergerfs installed: yes"), "{rendered}");
-        assert!(rendered.contains("mergerfs mount: active at /srv/merge"), "{rendered}");
-        assert!(rendered.contains("mergerfs unit: active mergerfs.service"), "{rendered}");
-        assert!(rendered.contains("systemd unit uses /etc/hddctl/other.toml"), "{rendered}");
+        assert!(
+            rendered.contains("mergerfs mount: active at /srv/merge"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("mergerfs unit: active mergerfs.service"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("systemd unit uses /etc/hddctl/other.toml"),
+            "{rendered}"
+        );
         assert!(rendered.contains("unit active"), "{rendered}");
-        assert!(checks.iter().filter(|check| check.level == Level::Warn).count() >= 3);
+        assert!(
+            checks
+                .iter()
+                .filter(|check| check.level == Level::Warn)
+                .count()
+                >= 3
+        );
         Ok(())
     }
 }

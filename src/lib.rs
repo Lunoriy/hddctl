@@ -4,18 +4,19 @@ pub mod audit;
 pub mod backup;
 mod branch_health;
 pub mod catalog;
+pub mod dashboard;
 pub mod devices;
 pub mod doctor;
 pub mod encryption;
 pub mod fans;
+#[cfg(feature = "fuse")]
+mod fault;
 pub mod health;
 pub mod intake;
 pub mod integrity;
-pub mod migrate;
-#[cfg(feature = "fuse")]
-mod fault;
 mod io_stats;
 mod media;
+pub mod migrate;
 pub mod names;
 mod ntfy;
 pub mod playback;

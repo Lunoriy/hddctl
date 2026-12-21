@@ -1,0 +1,20 @@
+[package]
+name = "hddctl-gui"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+license = "GPL-2.0-only"
+description = "Native Linux desktop for hddctl"
+publish = false
+
+[dependencies]
+anyhow = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+clap = { version = "4.5", features = ["derive"] }
+eframe = { version = "0.32.3", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
+hddctl = { path = "../.." }
+image = { version = "0.25", default-features = false }
+toml_edit = "0.22"
+
+[dev-dependencies]
+tempfile = "3"

@@ -111,6 +111,32 @@ fn save_journal(path: &Path, journal: &Journal) -> Result<()> {
     Ok(())
 }
 
+/// Summarize the journal without opening branch paths or starting a migration.
+pub fn status(mut output: impl Write) -> Result<()> {
+    let path = journal_path();
+    writeln!(output, "{}", path.display())?;
+    if !path.try_exists()? {
+        writeln!(output, "No migration journal.")?;
+        return Ok(());
+    }
+    let journal = read_journal(&path)?;
+    writeln!(output, "{} shows", journal.shows.len())?;
+    for show in journal.shows {
+        writeln!(
+            output,
+            "{}  {} → {}  [{}]",
+            show.show,
+            show.from.join(", "),
+            show.to,
+            show.state
+        )?;
+        if let Some(error) = show.error {
+            writeln!(output, "  {error}")?;
+        }
+    }
+    Ok(())
+}
+
 fn read_journal(path: &Path) -> Result<Journal> {
     let bytes = fs::read(path).with_context(|| format!("read {}", path.display()))?;
     let journal: Journal =
@@ -222,9 +248,8 @@ fn prune_empty_ancestors(start: &Path, root: &Path) {
 }
 
 fn test_corrupt_target() -> bool {
-    env::var("HDDCTL_MIGRATE_TEST_CORRUPT_TARGET").is_ok_and(|value| {
-        value == "1" || value.eq_ignore_ascii_case("true")
-    })
+    env::var("HDDCTL_MIGRATE_TEST_CORRUPT_TARGET")
+        .is_ok_and(|value| value == "1" || value.eq_ignore_ascii_case("true"))
 }
 
 fn corrupt_file(path: &Path) -> Result<()> {
@@ -729,8 +754,7 @@ fn rollback_show(
                         source.display()
                     );
                 }
-                fs::remove_file(target)
-                    .with_context(|| format!("remove {}", target.display()))?;
+                fs::remove_file(target).with_context(|| format!("remove {}", target.display()))?;
             }
             let target_root = roots
                 .get(&step.disk)

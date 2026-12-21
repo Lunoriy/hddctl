@@ -163,7 +163,15 @@ impl Filesystem for PoolFs {
         reply: ReplyWrite,
     ) {
         self.write_inner(
-            req, ino, fh, offset, data, write_flags, flags, lock_owner, reply,
+            req,
+            ino,
+            fh,
+            offset,
+            data,
+            write_flags,
+            flags,
+            lock_owner,
+            reply,
         );
     }
 
@@ -203,14 +211,7 @@ impl Filesystem for PoolFs {
         self.readdir_inner(req, ino, fh, offset, reply);
     }
 
-    fn releasedir(
-        &mut self,
-        req: &Request<'_>,
-        ino: u64,
-        fh: u64,
-        flags: i32,
-        reply: ReplyEmpty,
-    ) {
+    fn releasedir(&mut self, req: &Request<'_>, ino: u64, fh: u64, flags: i32, reply: ReplyEmpty) {
         self.releasedir_inner(req, ino, fh, flags, reply);
     }
 

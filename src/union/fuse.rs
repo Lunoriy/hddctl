@@ -153,9 +153,7 @@ impl PoolFs {
         // Index awake branches at mount so an existing library appears without a manual scan.
         // Sleeping branches are skipped without touching their branch paths.
         for branch in 0..filesystem.layout.branches.len() {
-            if filesystem.is_passively_sleeping(branch)
-                || !filesystem.branch_available(branch)
-            {
+            if filesystem.is_passively_sleeping(branch) || !filesystem.branch_available(branch) {
                 continue;
             }
             let root = filesystem.layout.branches[branch].root.clone();
@@ -168,9 +166,7 @@ impl PoolFs {
                 eprintln!("hddctl pool: could not index {name}: {error:#}");
             } else {
                 filesystem.clear_branch_failure(branch);
-                if let Err(error) =
-                    crate::backup::refresh_with(pool, &drive, &filesystem.linux)
-                {
+                if let Err(error) = crate::backup::refresh_with(pool, &drive, &filesystem.linux) {
                     eprintln!("hddctl pool: could not write snapshot for {name}: {error:#}");
                 }
             }
@@ -222,10 +218,7 @@ fn clear_stale_pool_mount(path: &Path) -> Result<()> {
     }
     let stale = match fs::read_dir(path) {
         Ok(_) => false,
-        Err(error) => matches!(
-            error.raw_os_error(),
-            Some(libc::ENOTCONN) | Some(libc::EIO)
-        ),
+        Err(error) => matches!(error.raw_os_error(), Some(libc::ENOTCONN) | Some(libc::EIO)),
     };
     if !stale {
         return Ok(());
@@ -242,9 +235,9 @@ fn clear_stale_pool_mount(path: &Path) -> Result<()> {
     for (program, arguments) in attempts {
         match Command::new(program).args(*arguments).arg(path).status() {
             Ok(status) if status.success() => {
-                let cleared = Linux::default().mounts().is_ok_and(|mounts| {
-                    mounts.iter().all(|mount| mount.target != path)
-                });
+                let cleared = Linux::default()
+                    .mounts()
+                    .is_ok_and(|mounts| mounts.iter().all(|mount| mount.target != path));
                 if cleared {
                     return Ok(());
                 }
@@ -253,10 +246,7 @@ fn clear_stale_pool_mount(path: &Path) -> Result<()> {
                     arguments.join(" ")
                 ));
             }
-            Ok(status) => errors.push(format!(
-                "{program} {} exited {status}",
-                arguments.join(" ")
-            )),
+            Ok(status) => errors.push(format!("{program} {} exited {status}", arguments.join(" "))),
             Err(error) => errors.push(format!("{program}: {error}")),
         }
     }

@@ -12,6 +12,7 @@ cargo build --release
 hddctl --config /etc/hddctl/pool.toml plan
 ```
 
+- [Native Linux desktop](apps/desktop/README.md)
 - [Commands](docs/commands.md)
 - [Configuration](docs/config.md)
 - [Install](docs/install.md)

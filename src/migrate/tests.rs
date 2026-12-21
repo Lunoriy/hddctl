@@ -22,7 +22,8 @@ impl FakeProbe {
     }
 
     fn space(mut self, path: &Path, free: u64, total: u64) -> Self {
-        self.spaces.insert(path.to_path_buf(), Space { total, free });
+        self.spaces
+            .insert(path.to_path_buf(), Space { total, free });
         self
     }
 
@@ -60,7 +61,9 @@ impl Probe for FakeProbe {
     }
 
     fn space(&self, path: &Path) -> Result<Space> {
-        self.calls.borrow_mut().push(format!("space {}", path.display()));
+        self.calls
+            .borrow_mut()
+            .push(format!("space {}", path.display()));
         ensure!(
             !self.refuse_paths.contains(path),
             "probed sleeping branch {}",
@@ -73,7 +76,9 @@ impl Probe for FakeProbe {
     }
 
     fn files(&self, root: &Path) -> Result<Vec<(PathBuf, u64)>> {
-        self.calls.borrow_mut().push(format!("files {}", root.display()));
+        self.calls
+            .borrow_mut()
+            .push(format!("files {}", root.display()));
         ensure!(
             !self.refuse_paths.contains(root),
             "probed sleeping branch {}",
@@ -274,7 +279,10 @@ fn plans_clean_split_and_pinned_shows_with_exact_free_space_math() -> Result<()>
     assert!(plan.steps.iter().all(|step| !step.rollback.is_empty()));
     let remove_command = plan.steps[5].command.as_deref().unwrap();
     assert!(remove_command.starts_with("systemctl disable --now \""));
-    assert!(remove_command.ends_with("-pool.mount\""), "{remove_command}");
+    assert!(
+        remove_command.ends_with("-pool.mount\""),
+        "{remove_command}"
+    );
 
     let mut text = Vec::new();
     write_text(&plan, &mut text)?;
@@ -309,7 +317,11 @@ fn refuses_unconfigured_branches_missing_free_space_duplicates_and_overfill() ->
     let error = build(
         &fixture,
         &probe,
-        &[fixture.branches[0].clone(), fixture.branches[1].clone(), extra],
+        &[
+            fixture.branches[0].clone(),
+            fixture.branches[1].clone(),
+            extra,
+        ],
         None,
     )
     .unwrap_err()
@@ -341,7 +353,10 @@ fn refuses_unconfigured_branches_missing_free_space_duplicates_and_overfill() ->
     let error = build(&duplicate, &dup_probe, &[], None)
         .unwrap_err()
         .to_string();
-    assert!(error.contains("duplicate path anime/Dup/Dup - 01.mkv"), "{error}");
+    assert!(
+        error.contains("duplicate path anime/Dup/Dup - 01.mkv"),
+        "{error}"
+    );
     assert!(error.contains("d1") && error.contains("d2"), "{error}");
     assert!(error.contains("Remove or rename one copy"), "{error}");
 
@@ -465,12 +480,18 @@ fn boundary_checksum_covers_size_and_first_and_last_megabyte() -> Result<()> {
     let mut changed = original.clone();
     changed[0] = 2;
     fs::write(&path, &changed)?;
-    assert_ne!(super::apply::boundary_checksum(&path, size as u64)?, checksum);
+    assert_ne!(
+        super::apply::boundary_checksum(&path, size as u64)?,
+        checksum
+    );
 
     let mut changed = original.clone();
     changed[size - 1] = 2;
     fs::write(&path, &changed)?;
-    assert_ne!(super::apply::boundary_checksum(&path, size as u64)?, checksum);
+    assert_ne!(
+        super::apply::boundary_checksum(&path, size as u64)?,
+        checksum
+    );
     Ok(())
 }
 

@@ -14,9 +14,8 @@ static MKV: LazyLock<Vec<u8>> = LazyLock::new(|| {
         &["eng"],
     )
 });
-static MP4: LazyLock<Vec<u8>> = LazyLock::new(|| {
-    mp4_fixture(1_380_000, b"hvc1", 1280, 720, &["jpn"], &["eng"])
-});
+static MP4: LazyLock<Vec<u8>> =
+    LazyLock::new(|| mp4_fixture(1_380_000, b"hvc1", 1280, 720, &["jpn"], &["eng"]));
 
 const HIGH: &str = "[Group A] Fern - 01v2 [1080p][BluRay].mkv";
 const LOW: &str = "[Group B] Fern - 01 [720p][WEB-DL].mkv";

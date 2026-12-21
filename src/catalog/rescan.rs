@@ -21,8 +21,7 @@ pub fn run(pool: &Pool, full: bool, mut output: impl Write) -> Result<()> {
             mounts.iter().find(|mount| mount.target == drive.mount)
         };
         let disk = find_disk(drive, &disks, mount);
-        let sleeping = disk
-            .is_some_and(|disk| linux.passive_spin(disk) == Spin::Standby);
+        let sleeping = disk.is_some_and(|disk| linux.passive_spin(disk) == Spin::Standby);
         if sleeping && !full {
             writeln!(output, "{}: skipped, disk asleep", drive.name)?;
             continue;
@@ -30,8 +29,9 @@ pub fn run(pool: &Pool, full: bool, mut output: impl Write) -> Result<()> {
         if sleeping && full {
             let disk = disk.context("disk disappeared")?;
             if linux.spin(disk) != Spin::Active {
-                host.spin_up(disk)
-                    .with_context(|| format!("wake disk {} ({})", drive.name, drive.mount.display()))?;
+                host.spin_up(disk).with_context(|| {
+                    format!("wake disk {} ({})", drive.name, drive.mount.display())
+                })?;
             }
         }
         let Some(mount) = mount else {
@@ -41,9 +41,10 @@ pub fn run(pool: &Pool, full: bool, mut output: impl Write) -> Result<()> {
         let expected_id = mount.id;
         let report = catalog.scan_diff(drive, &drive.mount, || {
             ensure!(
-                linux.mounts()?.iter().any(|current| {
-                    current.target == drive.mount && current.id == expected_id
-                }),
+                linux
+                    .mounts()?
+                    .iter()
+                    .any(|current| { current.target == drive.mount && current.id == expected_id }),
                 "mount changed at {}",
                 drive.mount.display()
             );

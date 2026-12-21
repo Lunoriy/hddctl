@@ -1,4 +1,5 @@
 mod binge;
+pub use binge::cache_usage;
 pub(crate) mod habit;
 
 use crate::activity::{Notice, Watch};
@@ -198,7 +199,8 @@ fn playback_path<'a>(
     if branch.is_none()
         && pool.fuse.enabled
         && !pool.fuse.hide_branches
-        && let Some((index, mapped)) = crate::union::Layout::from_pool(pool)?.branch_view(&normalized)
+        && let Some((index, mapped)) =
+            crate::union::Layout::from_pool(pool)?.branch_view(&normalized)
     {
         return Ok((path, mapped, Some(pool.drives[index].serial.as_str())));
     }

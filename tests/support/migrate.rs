@@ -79,7 +79,15 @@ case "$*" in
 esac
 cat lsblk.json"#,
     )?;
-    for tool in ["hdparm", "blkid", "wipefs", "mount", "umount", "systemctl", "mergerfs"] {
+    for tool in [
+        "hdparm",
+        "blkid",
+        "wipefs",
+        "mount",
+        "umount",
+        "systemctl",
+        "mergerfs",
+    ] {
         write_script(&bin.join(tool), "touch probed; exit 71")?;
     }
     let merged = root.join("pool");
@@ -160,7 +168,11 @@ impl Watcher {
     fn new() -> Result<Self> {
         // SAFETY: inotify_init1 returns a new descriptor on success.
         let fd = unsafe { libc::inotify_init1(libc::IN_CLOEXEC | libc::IN_NONBLOCK) };
-        ensure!(fd >= 0, "inotify_init1: {}", std::io::Error::last_os_error());
+        ensure!(
+            fd >= 0,
+            "inotify_init1: {}",
+            std::io::Error::last_os_error()
+        );
         // SAFETY: fd is owned by this test and wrapped once.
         Ok(Self {
             file: unsafe { File::from_raw_fd(fd) },
@@ -171,7 +183,11 @@ impl Watcher {
         let path = CString::new(path.as_os_str().as_bytes())?;
         // SAFETY: descriptor is live and path is a valid C string.
         let wd = unsafe { libc::inotify_add_watch(self.file.as_raw_fd(), path.as_ptr(), mask) };
-        ensure!(wd >= 0, "inotify_add_watch: {}", std::io::Error::last_os_error());
+        ensure!(
+            wd >= 0,
+            "inotify_add_watch: {}",
+            std::io::Error::last_os_error()
+        );
         Ok(())
     }
 
@@ -194,7 +210,14 @@ struct LoopFixture {
 }
 
 fn loop_fixture(sizes: (u64, u64)) -> Result<Option<LoopFixture>> {
-    if !loop_ready(&["losetup", "mount", "umount", "mkfs.ext4", "truncate", "lsblk"]) {
+    if !loop_ready(&[
+        "losetup",
+        "mount",
+        "umount",
+        "mkfs.ext4",
+        "truncate",
+        "lsblk",
+    ]) {
         skip("requires root, loop devices, and ext4 tools");
         return Ok(None);
     }
@@ -224,16 +247,8 @@ fn migrate_plans_a_show_split_across_two_loop_disks() -> Result<()> {
     let Some(fixture) = loop_fixture((64, 64))? else {
         return Ok(());
     };
-    write_branch_file(
-        &fixture.branches[0],
-        "anime/Shared/Shared - 01.mkv",
-        4096,
-    )?;
-    write_branch_file(
-        &fixture.branches[1],
-        "anime/Shared/Shared - 02.mkv",
-        8192,
-    )?;
+    write_branch_file(&fixture.branches[0], "anime/Shared/Shared - 01.mkv", 4096)?;
+    write_branch_file(&fixture.branches[1], "anime/Shared/Shared - 02.mkv", 8192)?;
     write_branch_file(&fixture.branches[0], "anime/Home/Home - 01.mkv", 1024)?;
     let config_path = fixture.root.join("pool.toml");
     let mounts_path = fixture.root.join("mounts");
@@ -246,7 +261,10 @@ fn migrate_plans_a_show_split_across_two_loop_disks() -> Result<()> {
     let before = snapshot(&watched)?;
     let output = run_migrate(&fixture.root, &["migrate", "--dry-run", "--json"])?;
     let plan: Value = serde_json::from_slice(&success(output)?)?;
-    assert!(!fixture.root.join("probed").exists(), "dry-run called a probe");
+    assert!(
+        !fixture.root.join("probed").exists(),
+        "dry-run called a probe"
+    );
     assert_eq!(snapshot(&watched)?, before);
 
     let branches = plan["branches"].as_array().unwrap();
@@ -337,7 +355,10 @@ fn migrate_refuses_a_full_loop_disk() -> Result<()> {
     assert!(!output.status.success(), "{}", output_text(&output));
     let stderr = String::from_utf8(output.stderr)?;
     assert!(stderr.contains("has no free space"), "{stderr}");
-    assert!(stderr.contains(&fixture.branches[1].display().to_string()), "{stderr}");
+    assert!(
+        stderr.contains(&fixture.branches[1].display().to_string()),
+        "{stderr}"
+    );
     assert!(stderr.contains("free space on it"), "{stderr}");
     Ok(())
 }
@@ -347,16 +368,8 @@ fn migrate_skips_a_sleeping_loop_disk_without_probing() -> Result<()> {
     let Some(fixture) = loop_fixture((64, 64))? else {
         return Ok(());
     };
-    write_branch_file(
-        &fixture.branches[0],
-        "anime/Shared/Shared - 01.mkv",
-        2048,
-    )?;
-    write_branch_file(
-        &fixture.branches[1],
-        "anime/Shared/Shared - 02.mkv",
-        4096,
-    )?;
+    write_branch_file(&fixture.branches[0], "anime/Shared/Shared - 01.mkv", 2048)?;
+    write_branch_file(&fixture.branches[1], "anime/Shared/Shared - 02.mkv", 4096)?;
     let pool = Pool::load(&fixture.root.join("pool.toml"))?;
     let mut catalog = Catalog::open_write(&pool.catalog)?;
     for (drive, mount) in pool.drives.iter().zip(&fixture.branches) {
@@ -395,7 +408,10 @@ fn migrate_skips_a_sleeping_loop_disk_without_probing() -> Result<()> {
     )?;
     let output = run_migrate(&fixture.root, &["migrate", "--dry-run", "--json"])?;
     let plan: Value = serde_json::from_slice(&success(output)?)?;
-    assert!(!fixture.root.join("probed").exists(), "sleeping disk was probed");
+    assert!(
+        !fixture.root.join("probed").exists(),
+        "sleeping disk was probed"
+    );
     assert!(
         watcher.events()?.is_empty(),
         "sleeping branch was opened or changed"
@@ -447,10 +463,7 @@ fn write_env_general(
         let number = &numbers[index];
         let block = sys.join("dev/block").join(number);
         fs::create_dir_all(block.join("device/power"))?;
-        fs::write(
-            block.join("device/power/runtime_status"),
-            "active\n",
-        )?;
+        fs::write(block.join("device/power/runtime_status"), "active\n")?;
         fs::write(block.join("size"), "131072\n")?;
         blockdevices.push(json!({
             "path": device.to_string_lossy(),
@@ -518,7 +531,14 @@ cat lsblk.json"#,
 }
 
 fn apply_fixture(sizes: &[u64], minfreespace: u64) -> Result<Option<ApplyFixture>> {
-    if !loop_ready(&["losetup", "mount", "umount", "mkfs.ext4", "truncate", "lsblk"]) {
+    if !loop_ready(&[
+        "losetup",
+        "mount",
+        "umount",
+        "mkfs.ext4",
+        "truncate",
+        "lsblk",
+    ]) {
         skip("requires root, loop devices, and ext4 tools");
         return Ok(None);
     }
@@ -596,21 +616,13 @@ fn migrate_apply_moves_show_to_home_and_removes_source() -> Result<()> {
     };
     let first = vec![7_u8; 1_200_003];
     let second = vec![9_u8; 1_300_005];
-    write_tree_file(
-        &fixture.branches[0],
-        "anime/Shared/Shared - 01.mkv",
-        &first,
-    )?;
+    write_tree_file(&fixture.branches[0], "anime/Shared/Shared - 01.mkv", &first)?;
     write_tree_file(
         &fixture.branches[1],
         "anime/Shared/Shared - 02.mkv",
         &second,
     )?;
-    write_tree_file(
-        &fixture.branches[1],
-        "anime/Clean/Clean - 01.mkv",
-        b"clean",
-    )?;
+    write_tree_file(&fixture.branches[1], "anime/Clean/Clean - 01.mkv", b"clean")?;
 
     let dry = run_migrate_with(
         &fixture.root,
@@ -650,7 +662,11 @@ fn migrate_apply_moves_show_to_home_and_removes_source() -> Result<()> {
         fs::read(fixture.branches[0].join("anime/Shared/Shared - 02.mkv"))?,
         second
     );
-    assert!(!fixture.branches[1].join("anime/Shared/Shared - 02.mkv").exists());
+    assert!(
+        !fixture.branches[1]
+            .join("anime/Shared/Shared - 02.mkv")
+            .exists()
+    );
     assert!(!fixture.branches[1].join("anime/Shared").exists());
     assert_eq!(
         fs::read(fixture.branches[1].join("anime/Clean/Clean - 01.mkv"))?,
@@ -671,8 +687,14 @@ fn migrate_apply_moves_show_to_home_and_removes_source() -> Result<()> {
     let source = fixture.branches[1].join("anime/Shared/Shared - 02.mkv");
     let target = fixture.branches[0].join("anime/Shared/Shared - 02.mkv");
     assert_eq!(step["show"], "anime/Shared");
-    assert_eq!(step["source_path"].as_str().unwrap(), source.to_str().unwrap());
-    assert_eq!(step["target_path"].as_str().unwrap(), target.to_str().unwrap());
+    assert_eq!(
+        step["source_path"].as_str().unwrap(),
+        source.to_str().unwrap()
+    );
+    assert_eq!(
+        step["target_path"].as_str().unwrap(),
+        target.to_str().unwrap()
+    );
     assert_eq!(step["bytes"], 1_300_005);
     assert_eq!(step["disk"], "d1");
     assert_eq!(step["source_disk"], "d2");
@@ -688,16 +710,8 @@ fn migrate_apply_resumes_after_a_crash() -> Result<()> {
     };
     let first = vec![7_u8; 400_007];
     let second = vec![7_u8; 500_009];
-    write_tree_file(
-        &fixture.branches[1],
-        "anime/Move/Move - 01.mkv",
-        &first,
-    )?;
-    write_tree_file(
-        &fixture.branches[1],
-        "anime/Move/Move - 02.mkv",
-        &second,
-    )?;
+    write_tree_file(&fixture.branches[1], "anime/Move/Move - 01.mkv", &first)?;
+    write_tree_file(&fixture.branches[1], "anime/Move/Move - 02.mkv", &second)?;
 
     let crash = run_migrate_with(
         &fixture.root,
@@ -750,16 +764,8 @@ fn migrate_rollback_restores_the_original_tree() -> Result<()> {
     };
     let first = vec![7_u8; 300_007];
     let second = vec![7_u8; 400_009];
-    write_tree_file(
-        &fixture.branches[1],
-        "anime/Show/Show - 01.mkv",
-        &first,
-    )?;
-    write_tree_file(
-        &fixture.branches[1],
-        "anime/Show/Show - 02.mkv",
-        &second,
-    )?;
+    write_tree_file(&fixture.branches[1], "anime/Show/Show - 01.mkv", &first)?;
+    write_tree_file(&fixture.branches[1], "anime/Show/Show - 02.mkv", &second)?;
     let watched = [fixture.branches[0].as_path(), fixture.branches[1].as_path()];
     let original = snapshot(&watched)?;
     let output = run_migrate_with(
@@ -798,11 +804,7 @@ fn migrate_rollback_refuses_a_file_edited_after_the_move() -> Result<()> {
         return Ok(());
     };
     let bytes = vec![7_u8; 300_007];
-    write_tree_file(
-        &fixture.branches[1],
-        "anime/Edited/Edited - 01.mkv",
-        &bytes,
-    )?;
+    write_tree_file(&fixture.branches[1], "anime/Edited/Edited - 01.mkv", &bytes)?;
     let output = run_migrate_with(
         &fixture.root,
         &fixture.journal,
@@ -823,7 +825,10 @@ fn migrate_rollback_refuses_a_file_edited_after_the_move() -> Result<()> {
     )?;
     assert_eq!(output.status.code(), Some(1), "{}", output_text(&output));
     let stdout = String::from_utf8(output.stdout)?;
-    assert!(stdout.contains("Refusing to roll back anime/Edited"), "{stdout}");
+    assert!(
+        stdout.contains("Refusing to roll back anime/Edited"),
+        "{stdout}"
+    );
     assert!(stdout.contains(target.to_str().unwrap()), "{stdout}");
     assert!(!source.exists());
     assert!(target.exists());
@@ -846,16 +851,8 @@ fn migrate_verification_failure_keeps_the_source() -> Result<()> {
     };
     let first = vec![7_u8; 300_007];
     let second = vec![7_u8; 400_009];
-    write_tree_file(
-        &fixture.branches[1],
-        "anime/Bad/Bad - 01.mkv",
-        &first,
-    )?;
-    write_tree_file(
-        &fixture.branches[1],
-        "anime/Bad/Bad - 02.mkv",
-        &second,
-    )?;
+    write_tree_file(&fixture.branches[1], "anime/Bad/Bad - 01.mkv", &first)?;
+    write_tree_file(&fixture.branches[1], "anime/Bad/Bad - 02.mkv", &second)?;
     let output = run_migrate_with(
         &fixture.root,
         &fixture.journal,
@@ -894,11 +891,7 @@ fn migrate_apply_refuses_a_full_target_disk() -> Result<()> {
         return Ok(());
     };
     let bytes = vec![7_u8; 64];
-    write_tree_file(
-        &fixture.branches[1],
-        "anime/Show/Show - 01.mkv",
-        &bytes,
-    )?;
+    write_tree_file(&fixture.branches[1], "anime/Show/Show - 01.mkv", &bytes)?;
     let filler = fixture.branches[0].join("filler.bin");
     let mut file = File::create(&filler)?;
     let chunk = vec![0_u8; 1024 * 1024];
@@ -921,7 +914,10 @@ fn migrate_apply_refuses_a_full_target_disk() -> Result<()> {
     assert!(!output.status.success(), "{}", output_text(&output));
     let stderr = String::from_utf8(output.stderr)?;
     assert!(stderr.contains("has no free space"), "{stderr}");
-    assert!(stderr.contains(fixture.branches[0].to_str().unwrap()), "{stderr}");
+    assert!(
+        stderr.contains(fixture.branches[0].to_str().unwrap()),
+        "{stderr}"
+    );
     assert_eq!(
         fs::read(fixture.branches[1].join("anime/Show/Show - 01.mkv"))?,
         bytes
@@ -936,11 +932,7 @@ fn migrate_apply_wakes_only_the_source_and_target_disks() -> Result<()> {
         return Ok(());
     };
     let bytes = vec![7_u8; 300_007];
-    write_tree_file(
-        &fixture.branches[1],
-        "anime/Sleepy/Sleepy - 01.mkv",
-        &bytes,
-    )?;
+    write_tree_file(&fixture.branches[1], "anime/Sleepy/Sleepy - 01.mkv", &bytes)?;
     let pool = Pool::load(&fixture.root.join("pool.toml"))?;
     let mut catalog = Catalog::open_write(&pool.catalog)?;
     for (drive, branch) in pool.drives.iter().zip(&fixture.branches) {
@@ -967,11 +959,7 @@ fn migrate_apply_wakes_only_the_source_and_target_disks() -> Result<()> {
     third_watcher.add(&fixture.devices[2], libc::IN_OPEN | libc::IN_ACCESS)?;
     third_watcher.add(
         &fixture.branches[2],
-        libc::IN_OPEN
-            | libc::IN_ACCESS
-            | libc::IN_MODIFY
-            | libc::IN_CREATE
-            | libc::IN_DELETE,
+        libc::IN_OPEN | libc::IN_ACCESS | libc::IN_MODIFY | libc::IN_CREATE | libc::IN_DELETE,
     )?;
 
     let output = run_migrate_with(
@@ -986,7 +974,11 @@ fn migrate_apply_wakes_only_the_source_and_target_disks() -> Result<()> {
         fs::read(fixture.branches[0].join("anime/Sleepy/Sleepy - 01.mkv"))?,
         bytes
     );
-    assert!(!fixture.branches[1].join("anime/Sleepy/Sleepy - 01.mkv").exists());
+    assert!(
+        !fixture.branches[1]
+            .join("anime/Sleepy/Sleepy - 01.mkv")
+            .exists()
+    );
     assert!(
         !source_watcher.events()?.is_empty(),
         "sleeping source disk was not woken"
@@ -997,9 +989,10 @@ fn migrate_apply_wakes_only_the_source_and_target_disks() -> Result<()> {
     );
     let hdparm_log = fs::read_to_string(fixture.root.join("hdparm.log")).unwrap_or_default();
     let logged = |device: &Path| {
-        hdparm_log
-            .lines()
-            .any(|line| line.split_whitespace().any(|arg| arg == device.to_str().unwrap()))
+        hdparm_log.lines().any(|line| {
+            line.split_whitespace()
+                .any(|arg| arg == device.to_str().unwrap())
+        })
     };
     assert!(
         logged(&fixture.devices[1]),

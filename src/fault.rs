@@ -51,9 +51,7 @@ mod imp {
             let period = match parts.next() {
                 None => 1,
                 Some(rate) => match rate.trim().parse::<f64>() {
-                    Ok(rate) if rate > 0.0 && rate <= 1.0 => {
-                        ((1.0 / rate).round() as u64).max(1)
-                    }
+                    Ok(rate) if rate > 0.0 && rate <= 1.0 => ((1.0 / rate).round() as u64).max(1),
                     _ => {
                         eprintln!("hddctl fault: ignoring invalid rate in {item:?}");
                         continue;
@@ -80,7 +78,9 @@ mod imp {
             let spec = env::var("HDDCTL_FAULT").unwrap_or_default();
             Mutex::new(parse(&spec))
         });
-        let mut rules = rules.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut rules = rules
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         for rule in rules.iter_mut().filter(|rule| rule.op == op) {
             rule.calls = rule.calls.wrapping_add(1);
             if rule.calls % rule.period == 0 {

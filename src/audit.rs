@@ -18,29 +18,29 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::Write;
 use std::path::Path;
 
-#[derive(Args)]
+#[derive(Args, Default)]
 pub struct Options {
     /// Report episode gaps and list specials.
     #[arg(long, visible_alias = "gaps")]
-    missing: bool,
+    pub missing: bool,
     /// Report multiple copies of an episode.
     #[arg(long, visible_alias = "dupes")]
-    duplicates: bool,
+    pub duplicates: bool,
     /// Report empty files, incomplete downloads and container mismatches.
     #[arg(long)]
-    broken: bool,
+    pub broken: bool,
     /// Compare 720p and 1080p copies and different release groups.
     #[arg(long)]
-    upgrades: bool,
+    pub upgrades: bool,
     /// Report cataloged bytes per show and disk.
     #[arg(long)]
-    storage: bool,
+    pub storage: bool,
     /// Write the report as JSON.
     #[arg(long)]
-    json: bool,
+    pub json: bool,
     /// Show only findings the owner could address by deleting or renaming.
     #[arg(long)]
-    fixable: bool,
+    pub fixable: bool,
 }
 
 impl Options {
@@ -59,9 +59,9 @@ impl Options {
 }
 
 #[derive(Serialize)]
-struct Audit {
+pub struct Audit {
     disks: BTreeMap<String, DiskNotice>,
-    shows: Vec<Show>,
+    pub shows: Vec<Show>,
 }
 
 #[derive(Serialize)]
@@ -72,8 +72,8 @@ struct DiskNotice {
 }
 
 #[derive(Default, Serialize)]
-struct Show {
-    show: String,
+pub struct Show {
+    pub show: String,
     missing: Vec<Gap>,
     episodes: Vec<EpisodeFinding>,
     specials: Vec<SpecialFinding>,
@@ -157,6 +157,29 @@ struct ShowInventory {
 }
 
 pub fn run(pool: &Pool, options: Options, output: impl Write) -> Result<()> {
+    let json = options.json;
+    let report = inspect(pool, options)?;
+    if json {
+        report::write_json(&report, output)
+    } else {
+        text::write(&report, output)?;
+        Ok(())
+    }
+}
+
+impl Audit {
+    pub fn write_notices(&self, output: impl Write) -> std::io::Result<()> {
+        text::write_notices(self, output)
+    }
+}
+
+impl Show {
+    pub fn write_details(&self, output: impl Write) -> std::io::Result<()> {
+        text::write_details(self, output)
+    }
+}
+
+pub fn inspect(pool: &Pool, options: Options) -> Result<Audit> {
     let options = options.selected();
     let catalog = Catalog::open_read_only(&pool.catalog)?;
     let inventory =
@@ -175,12 +198,7 @@ pub fn run(pool: &Pool, options: Options, output: impl Write) -> Result<()> {
             .or_else(|| matching_disk(drive, &disks).ok().flatten());
         disk.is_some_and(|disk| linux.passive_spin(disk) == Spin::Standby)
     });
-    if options.json {
-        report::write_json(&report, output)
-    } else {
-        text::write(&report, output)?;
-        Ok(())
-    }
+    Ok(report)
 }
 
 fn collect(
@@ -230,12 +248,14 @@ fn collect(
         }
         show.add(file, name, disk, disks.get_mut(*disk).unwrap(), options);
     }
-    for count in inventory.counts {
-        let show = shows.entry(count.show_key).or_default();
-        if show.report.show.is_empty() {
-            show.report.show = count.show;
+    if options.missing {
+        for count in inventory.counts {
+            let show = shows.entry(count.show_key).or_default();
+            if show.report.show.is_empty() {
+                show.report.show = count.show;
+            }
+            show.expected.insert(count.season, count.episodes);
         }
-        show.expected.insert(count.season, count.episodes);
     }
     let shows = shows
         .into_values()
@@ -299,7 +319,10 @@ impl ShowInventory {
         let mismatch = expected
             .zip(detected)
             .filter(|(expected, detected)| expected != detected);
-        let record = row.header_record.as_deref().and_then(HeaderRecord::from_json);
+        let record = row
+            .header_record
+            .as_deref()
+            .and_then(HeaderRecord::from_json);
         let usable = row.size != 0 && !name.incomplete && mismatch.is_none();
         let mut problems = Vec::new();
         if options.broken {
@@ -324,10 +347,7 @@ impl ShowInventory {
                     }),
                     (Some(_), Some(record)) => match record.status {
                         HeaderStatus::NoHeader => problems.push(Problem::NoHeader {
-                            reason: record
-                                .reason
-                                .clone()
-                                .unwrap_or_else(|| "no header".into()),
+                            reason: record.reason.clone().unwrap_or_else(|| "no header".into()),
                         }),
                         HeaderStatus::Ok => match record.header.as_ref() {
                             Some(header) => {
