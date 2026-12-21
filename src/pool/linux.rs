@@ -1,0 +1,308 @@
+use super::{Action, Host, Merge};
+use crate::devices::{Block, Linux, Mount, checked};
+use anyhow::{Context, Result, ensure};
+use serde::Deserialize;
+use std::ffi::{CString, OsStr, OsString};
+use std::fmt::{self, Display, Formatter};
+use std::fs::{self, File, OpenOptions};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
+use std::path::Path;
+
+#[derive(Default)]
+pub struct LinuxHost {
+    devices: Linux,
+}
+
+impl Host for LinuxHost {
+    fn disks(&self) -> Result<Vec<Block>> {
+        self.devices.disks()
+    }
+
+    fn mounts(&self) -> Result<Vec<Mount>> {
+        self.devices.mounts()
+    }
+
+    fn has_holders(&self, block: &Block) -> Result<bool> {
+        self.devices.has_holders(block)
+    }
+
+    fn signatures(&self, block: &Block) -> Result<Vec<String>> {
+        #[derive(Deserialize)]
+        struct Wipefs {
+            signatures: Vec<Signature>,
+        }
+
+        #[derive(Deserialize)]
+        struct Signature {
+            #[serde(rename = "type")]
+            kind: String,
+        }
+
+        verify_node(block)?;
+        let output = checked(
+            "wipefs",
+            [
+                OsStr::new("--no-act"),
+                OsStr::new("--json"),
+                OsStr::new("--output"),
+                OsStr::new("TYPE"),
+                block.path.as_os_str(),
+            ],
+        )?;
+        Ok(serde_json::from_slice::<Wipefs>(&output)?
+            .signatures
+            .into_iter()
+            .map(|signature| signature.kind)
+            .collect())
+    }
+
+    fn merge(&self, path: &Path) -> Result<Merge> {
+        let config = path.join(".mergerfs");
+        Ok(Merge {
+            branches: get_attr(&config, "branches")?,
+            create_policy: get_attr(&config, "category.create")?,
+            xattr: get_attr(&config, "xattr")?,
+        })
+    }
+
+    fn preflight(&self, actions: &[Action]) -> Result<()> {
+        for action in actions {
+            if let Some((program, _)) = command(action) {
+                ensure!(
+                    executable(program),
+                    "{program} is required to apply this plan"
+                );
+            }
+            if let Action::Mount(_, target) | Action::CreateMerge(target, _) = action {
+                check_target(target)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn run(&mut self, action: &Action) -> Result<()> {
+        match action {
+            Action::Format(block) | Action::Idle(block, _) => verify_node(block)?,
+            Action::Mount(block, target) => {
+                verify_node(block)?;
+                create_target(target)?;
+            }
+            Action::CreateMerge(target, _) => create_target(target)?,
+            Action::UpdateMerge(target, old, desired) => {
+                let config = target.join(".mergerfs");
+                if old.branches != desired.branches {
+                    set_attr(&config, "branches", &desired.branches)?;
+                }
+                if old.create_policy != desired.create_policy {
+                    set_attr(&config, "category.create", &desired.create_policy)?;
+                }
+                if old.xattr != desired.xattr {
+                    set_attr(&config, "xattr", &desired.xattr)?;
+                }
+            }
+            Action::RemoveMerge(_) => {}
+        }
+        if let Some((program, args)) = command(action) {
+            checked(program, args)?;
+        }
+        Ok(())
+    }
+}
+
+pub fn lock_apply() -> Result<File> {
+    let lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open("/run/lock/hddctl.lock")
+        .context("open /run/lock/hddctl.lock")?;
+    let metadata = lock.metadata()?;
+    // SAFETY: geteuid takes no arguments and has no memory preconditions.
+    let euid = unsafe { libc::geteuid() };
+    ensure!(
+        metadata.is_file() && metadata.uid() == euid && metadata.mode() & 0o022 == 0,
+        "unsafe apply lock file"
+    );
+    lock.try_lock().context("lock the pool for apply")?;
+    Ok(lock)
+}
+
+fn verify_node(block: &Block) -> Result<()> {
+    let info =
+        fs::metadata(&block.path).with_context(|| format!("inspect {}", block.path.display()))?;
+    let raw = info.rdev();
+    let number = format!("{}:{}", libc::major(raw), libc::minor(raw));
+    ensure!(
+        info.file_type().is_block_device() && number == block.number,
+        "device node changed at {}",
+        block.path.display()
+    );
+    Ok(())
+}
+
+fn executable(program: &str) -> bool {
+    std::env::var_os("PATH").is_some_and(|paths| {
+        std::env::split_paths(&paths).any(|path| {
+            let candidate = path.join(program);
+            candidate.is_file()
+                && CString::new(candidate.as_os_str().as_bytes()).is_ok_and(|path| {
+                    // SAFETY: path is a live NUL-terminated string for this call.
+                    unsafe { libc::access(path.as_ptr(), libc::X_OK) == 0 }
+                })
+        })
+    })
+}
+
+fn create_target(path: &Path) -> Result<()> {
+    check_target(path)?;
+    fs::create_dir_all(path).with_context(|| format!("create {}", path.display()))?;
+    check_target(path)
+}
+
+fn check_target(path: &Path) -> Result<()> {
+    let existing = path
+        .ancestors()
+        .find(|ancestor| fs::symlink_metadata(ancestor).is_ok())
+        .context("could not find an existing mount target ancestor")?;
+    ensure!(
+        existing.canonicalize()? == existing && existing.is_dir(),
+        "mount target {} traverses a symlink or non-directory",
+        path.display()
+    );
+    if existing == path {
+        ensure!(
+            fs::read_dir(path)?.next().transpose()?.is_none(),
+            "mount target {} is not empty",
+            path.display()
+        );
+    }
+    Ok(())
+}
+
+fn get_attr(path: &Path, name: &str) -> Result<String> {
+    let key = format!("user.mergerfs.{name}");
+    let value = xattr::get(path, &key)
+        .with_context(|| format!("read {key} from {}", path.display()))?
+        .with_context(|| format!("{} has no {key}", path.display()))?;
+    Ok(String::from_utf8(value)?)
+}
+
+fn set_attr(path: &Path, name: &str, value: &str) -> Result<()> {
+    let key = format!("user.mergerfs.{name}");
+    xattr::set(path, &key, value.as_bytes())
+        .with_context(|| format!("set {key} on {}", path.display()))
+}
+
+fn command(action: &Action) -> Option<(&'static str, Vec<OsString>)> {
+    fn path_arg(path: &Path) -> OsString {
+        path.as_os_str().to_owned()
+    }
+
+    Some(match action {
+        Action::Format(block) => ("mkfs.ext4", vec![path_arg(&block.path)]),
+        Action::Mount(block, target) => (
+            "mount",
+            vec![
+                "-t".into(),
+                "ext4".into(),
+                "-o".into(),
+                "nosuid,nodev".into(),
+                path_arg(&block.path),
+                path_arg(target),
+            ],
+        ),
+        Action::Idle(block, timeout) => (
+            "hdparm",
+            vec![
+                "-S".into(),
+                timeout.to_string().into(),
+                path_arg(&block.path),
+            ],
+        ),
+        Action::CreateMerge(target, merge) => (
+            "mergerfs",
+            vec![
+                "-o".into(),
+                format!(
+                    "category.create={},xattr={},nosuid,nodev",
+                    merge.create_policy, merge.xattr
+                )
+                .into(),
+                merge.branches.clone().into(),
+                path_arg(target),
+            ],
+        ),
+        Action::UpdateMerge(..) => return None,
+        Action::RemoveMerge(target) => ("umount", vec![path_arg(target)]),
+    })
+}
+
+impl Display for Action {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        if let Action::UpdateMerge(path, old, desired) = self {
+            write!(f, "update mergerfs at {}", path.display())?;
+            for (name, old, new) in [
+                ("branches", &old.branches, &desired.branches),
+                (
+                    "category.create",
+                    &old.create_policy,
+                    &desired.create_policy,
+                ),
+                ("xattr", &old.xattr, &desired.xattr),
+            ] {
+                if old != new {
+                    write!(f, " {name}={new:?}")?;
+                }
+            }
+            return Ok(());
+        }
+        if let Some((program, args)) = command(self) {
+            write!(f, "{program}")?;
+            for arg in args {
+                write!(f, " {arg:?}")?;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn displays_real_mergerfs_and_hdparm_arguments() {
+        let config = Merge {
+            branches: "/mnt/d1=RW:/mnt/d2=RW".into(),
+            create_policy: "epmfs".into(),
+            xattr: "passthrough".into(),
+        };
+        let (_, args) = command(&Action::CreateMerge("/pool".into(), config)).unwrap();
+        assert_eq!(
+            args,
+            [
+                "-o",
+                "category.create=epmfs,xattr=passthrough,nosuid,nodev",
+                "/mnt/d1=RW:/mnt/d2=RW",
+                "/pool"
+            ]
+        );
+    }
+
+    #[test]
+    fn refuses_targets_with_files_or_symlink_ancestors() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let real = root.path().join("real");
+        fs::create_dir(&real)?;
+        std::os::unix::fs::symlink(&real, root.path().join("link"))?;
+        assert!(check_target(&root.path().join("link/new")).is_err());
+        assert!(check_target(&real).is_ok());
+        fs::write(real.join("existing"), "keep")?;
+        assert!(check_target(&real).is_err());
+        Ok(())
+    }
+}

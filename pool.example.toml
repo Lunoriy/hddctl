@@ -1,0 +1,10 @@
+merged = "/srv/anime"
+catalog = "catalog.sqlite3"
+
+[[drives]]
+name = "d1"
+serial = "REPLACE-WITH-DISK-SERIAL"
+mount = "/mnt/anime/d1"
+# ATA hdparm -S code. 120 is 10 minutes. 0 disables the timer.
+idle_timeout = 120
+prepare = false

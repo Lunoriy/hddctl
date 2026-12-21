@@ -1,0 +1,380 @@
+mod activity;
+
+use self::activity::Watch;
+use crate::devices::{Linux, Spin};
+use crate::pool::{Pool, matching_disk, merge_mount, mounted_drive};
+use anyhow::Result;
+use ratatui::crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
+use ratatui::layout::{Constraint, Layout};
+use ratatui::style::{Color, Style};
+use ratatui::widgets::{Block, Paragraph, Row, Table, TableState, Wrap};
+use ratatui::{DefaultTerminal, Frame};
+use std::collections::HashMap;
+use std::ffi::CString;
+use std::io;
+use std::mem::MaybeUninit;
+use std::os::unix::ffi::OsStrExt;
+use std::path::Path;
+use std::sync::{Arc, mpsc};
+use std::thread;
+use std::time::{Duration, Instant};
+
+const REFRESH: Duration = Duration::from_secs(2);
+const FRAME_INTERVAL: Duration = Duration::from_millis(200);
+
+#[derive(Debug)]
+struct DiskRow {
+    name: String,
+    spin: Spin,
+    temperature: Option<i64>,
+    free: Option<u128>,
+    cached: bool,
+}
+
+fn poll_disks(
+    pool: &Pool,
+    linux: &Linux,
+    free_cache: &mut HashMap<String, (u64, u128)>,
+) -> Result<Vec<DiskRow>> {
+    let disks = linux.disks()?;
+    let mounts = linux.mounts()?;
+    let mut rows = Vec::with_capacity(pool.drives.len());
+    for drive in &pool.drives {
+        let disk = matching_disk(drive, &disks)?;
+        let spin = disk.map_or(Spin::Missing, |disk| linux.spin(disk));
+        let mut temperature = None;
+        let mut free = None;
+        let mut cached = false;
+        let mount = mounted_drive(drive, &disks, &mounts).ok().flatten();
+        if spin == Spin::Active {
+            temperature = disk.and_then(|disk| linux.temperature(disk));
+            if let Some(mount) = mount
+                && let Ok(bytes) = free_space(&drive.mount)
+            {
+                free_cache.insert(drive.serial.clone(), (mount.id, bytes));
+                free = Some(bytes);
+            }
+        }
+        if free.is_none()
+            && let Some(mount) = mount
+            && let Some((id, bytes)) = free_cache.get(&drive.serial)
+            && *id == mount.id
+        {
+            free = Some(*bytes);
+            cached = true;
+        }
+        rows.push(DiskRow {
+            name: drive.name.clone(),
+            spin,
+            temperature,
+            free,
+            cached,
+        });
+    }
+    Ok(rows)
+}
+
+fn free_space(path: &Path) -> io::Result<u128> {
+    let path = CString::new(path.as_os_str().as_bytes())?;
+    let mut stats = MaybeUninit::<libc::statvfs>::uninit();
+    // SAFETY: path is NUL-terminated and stats provides writable storage for statvfs.
+    let result = unsafe { libc::statvfs(path.as_ptr(), stats.as_mut_ptr()) };
+    if result != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: statvfs initializes the structure on success.
+    let stats = unsafe { stats.assume_init() };
+    Ok(u128::from(stats.f_bavail) * u128::from(stats.f_frsize))
+}
+
+pub fn run(pool: Pool) -> Result<()> {
+    let mut terminal = ratatui::try_init()?;
+    let result = dashboard(&mut terminal, Arc::new(pool));
+    let restore = ratatui::try_restore();
+    result?;
+    restore?;
+    Ok(())
+}
+
+fn dashboard(terminal: &mut DefaultTerminal, pool: Arc<Pool>) -> Result<()> {
+    let (snapshots, receiver) = mpsc::sync_channel(1);
+    let (_stop, stopped) = mpsc::channel::<()>();
+    let config = Arc::clone(&pool);
+    thread::spawn(move || {
+        let linux = Linux::default();
+        let mut free_cache = HashMap::new();
+        loop {
+            let snapshot = poll_disks(&config, &linux, &mut free_cache);
+            if let Err(mpsc::TrySendError::Disconnected(_)) = snapshots.try_send(snapshot) {
+                break;
+            }
+            if !matches!(
+                stopped.recv_timeout(REFRESH),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            ) {
+                break;
+            }
+        }
+    });
+
+    let mut rows: Vec<_> = pool
+        .drives
+        .iter()
+        .map(|drive| DiskRow {
+            name: drive.name.clone(),
+            spin: Spin::Unknown,
+            temperature: None,
+            free: None,
+            cached: false,
+        })
+        .collect();
+    let mut status = String::new();
+    let mut table = TableState::default();
+    let mut activity = Activity::default();
+    loop {
+        if let Ok(snapshot) = receiver.try_recv() {
+            match snapshot {
+                Ok(new_rows) => {
+                    rows = new_rows;
+                    status.clear();
+                }
+                Err(error) => status = format!("Disk poll failed: {error:#}"),
+            }
+        }
+        activity.poll(&pool.merged);
+        terminal.draw(|frame| {
+            render(frame, &rows, &activity.label, &status, &mut table);
+        })?;
+        if event::poll(FRAME_INTERVAL)?
+            && let Event::Key(key) = event::read()?
+            && key.kind == KeyEventKind::Press
+        {
+            match key.code {
+                KeyCode::Char('q') | KeyCode::Esc => return Ok(()),
+                KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    return Ok(());
+                }
+                KeyCode::Down if !rows.is_empty() => {
+                    table.select(Some(
+                        table
+                            .selected()
+                            .map_or(0, |row| (row + 1).min(rows.len() - 1)),
+                    ));
+                }
+                KeyCode::Up if !rows.is_empty() => {
+                    table.select(Some(
+                        table.selected().map_or(0, |row| row.saturating_sub(1)),
+                    ));
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct Activity {
+    watch: Option<Watch>,
+    mount_id: Option<u64>,
+    last_check: Option<Instant>,
+    label: String,
+}
+
+impl Activity {
+    fn poll(&mut self, merged: &Path) {
+        let now = Instant::now();
+        if self
+            .last_check
+            .is_none_or(|last| now.duration_since(last) >= REFRESH)
+        {
+            self.last_check = Some(now);
+            let linux = Linux::default();
+            let mount_id = linux
+                .mounts()
+                .and_then(|mounts| Ok(merge_mount(merged, &mounts)?.map(|mount| mount.id)));
+            match mount_id {
+                Ok(Some(id)) if self.mount_id == Some(id) && self.watch.is_some() => {}
+                Ok(Some(id)) => {
+                    self.watch = match Watch::new(merged) {
+                        Ok(watch) => Some(watch),
+                        Err(error) => {
+                            self.label = format!("Read tracking unavailable: {error:#}");
+                            None
+                        }
+                    };
+                    self.mount_id = Some(id);
+                }
+                Ok(None) => {
+                    self.watch = None;
+                    self.mount_id = None;
+                    self.label = "Merged view is unmounted.".into();
+                }
+                Err(error) => {
+                    self.watch = None;
+                    self.mount_id = None;
+                    self.label = format!("Read tracking unavailable: {error:#}");
+                }
+            }
+        }
+        if let Some(watch) = &mut self.watch {
+            match watch.poll() {
+                Ok(path) => {
+                    self.label = path.map_or_else(|| "No recent reads.".into(), display_path)
+                }
+                Err(error) => {
+                    self.watch = None;
+                    self.label = format!("Read tracking unavailable: {error:#}");
+                }
+            }
+        }
+    }
+}
+
+fn display_path(path: &Path) -> String {
+    let mut display = String::new();
+    for character in path.to_string_lossy().chars() {
+        if character.is_control() {
+            display.extend(character.escape_default());
+        } else {
+            display.push(character);
+        }
+    }
+    display
+}
+
+fn render(
+    frame: &mut Frame,
+    disks: &[DiskRow],
+    activity: &str,
+    status: &str,
+    state: &mut TableState,
+) {
+    let [drives, reads, footer] = Layout::vertical([
+        Constraint::Min(3),
+        Constraint::Length(4),
+        Constraint::Length(if status.is_empty() { 1 } else { 2 }),
+    ])
+    .areas(frame.area());
+    if disks.is_empty() {
+        frame.render_widget(
+            Paragraph::new("No drives configured.").block(Block::bordered().title("Drives")),
+            drives,
+        );
+    } else {
+        let rows = disks.iter().map(|disk| {
+            let spin = match disk.spin {
+                Spin::Active => "Active",
+                Spin::Standby => "Standby",
+                Spin::Unknown => "Unknown",
+                Spin::Missing => "Missing",
+            };
+            let temperature = disk.temperature.map_or_else(
+                || "—".into(),
+                |value| format!("{:.1} °C", value as f64 / 1000.0),
+            );
+            let free = disk.free.map_or_else(
+                || "—".into(),
+                |free| {
+                    format!(
+                        "{:.1} GiB{}",
+                        free as f64 / (1_u64 << 30) as f64,
+                        if disk.cached { " *" } else { "" }
+                    )
+                },
+            );
+            Row::new([disk.name.clone(), spin.into(), temperature, free])
+        });
+        let table = Table::new(
+            rows,
+            [
+                Constraint::Percentage(25),
+                Constraint::Percentage(25),
+                Constraint::Percentage(23),
+                Constraint::Percentage(27),
+            ],
+        )
+        .header(Row::new(["Disk", "Spin", "Temp", "Free"]))
+        .block(Block::bordered().title("Drives"))
+        .row_highlight_style(Style::default().bg(Color::DarkGray));
+        frame.render_stateful_widget(table, drives, state);
+    }
+    frame.render_widget(
+        Paragraph::new(activity)
+            .wrap(Wrap { trim: false })
+            .block(Block::bordered().title("Current read")),
+        reads,
+    );
+    let hints = if disks.iter().any(|disk| disk.cached) {
+        "q Quit  ↑/↓ Select drive  * Last measured free space"
+    } else {
+        "q Quit  ↑/↓ Select drive"
+    };
+    let footer_text = if status.is_empty() {
+        hints.into()
+    } else {
+        format!("{hints}\n{status}")
+    };
+    frame.render_widget(Paragraph::new(footer_text), footer);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::{Terminal, backend::TestBackend};
+
+    fn contents(disks: &[DiskRow], current: &str, size: (u16, u16)) -> Result<String> {
+        let backend = TestBackend::new(size.0, size.1);
+        let mut terminal = Terminal::new(backend)?;
+        terminal.draw(|frame| render(frame, disks, current, "", &mut TableState::default()))?;
+        Ok(terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect())
+    }
+
+    #[test]
+    fn renders_empty_and_small_terminals() -> Result<()> {
+        let view = contents(&[], "Merged view is unmounted.", (80, 12))?;
+        assert!(view.contains("No drives configured."));
+        assert!(view.contains("Merged view is unmounted."));
+        contents(&[], "", (15, 3))?;
+        Ok(())
+    }
+
+    #[test]
+    fn renders_fixture_drives_and_current_read() -> Result<()> {
+        let rows = [
+            DiskRow {
+                name: "d1".into(),
+                spin: Spin::Active,
+                temperature: Some(36_500),
+                free: Some(2 << 30),
+                cached: false,
+            },
+            DiskRow {
+                name: "d2".into(),
+                spin: Spin::Standby,
+                temperature: None,
+                free: Some(5 << 30),
+                cached: true,
+            },
+        ];
+        let view = contents(&rows, "Frieren - 12.mkv", (80, 12))?;
+        for expected in [
+            "d1",
+            "Active",
+            "36.5 °C",
+            "d2",
+            "Standby",
+            "5.0 GiB *",
+            "Frieren - 12.mkv",
+        ] {
+            assert!(view.contains(expected), "missing {expected}");
+        }
+        assert!(free_space(tempfile::tempdir()?.path())? > 0);
+        Ok(())
+    }
+}
