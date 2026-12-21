@@ -5,7 +5,6 @@ mod scratch;
 mod transfer;
 
 use crate::devices::Linux;
-use crate::doctor::Level;
 use crate::io_stats::{HeatSampler, Source};
 use crate::pool::{Pool, matching_disk};
 use anyhow::{Result, ensure};
@@ -20,6 +19,25 @@ use std::thread;
 use std::time::Duration;
 
 const DEFAULT_SIZE: u64 = 1_500_000_000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Level {
+    Ok,
+    Warn,
+    Skip,
+    Fail,
+}
+
+impl Level {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ok => "ok",
+            Self::Warn => "warn",
+            Self::Skip => "skip",
+            Self::Fail => "fail",
+        }
+    }
+}
 
 #[derive(Args)]
 pub struct Options {
@@ -84,6 +102,10 @@ fn warn(detail: impl Into<String>) -> Outcome {
     Ok((Level::Warn, detail.into()))
 }
 
+fn skip(detail: impl Into<String>) -> Outcome {
+    Ok((Level::Skip, detail.into()))
+}
+
 pub fn run(options: &Options, path: &Path, output: &mut impl Write) -> Result<ExitCode> {
     let mut report = Report {
         output,
@@ -106,7 +128,12 @@ pub fn run(options: &Options, path: &Path, output: &mut impl Write) -> Result<Ex
             report.record("sleep-hold", hardware::sleep_hold(path, &mut confirmation))?;
             hardware::smart(path, None, &mut report)?;
             scratch_checks(Some(DEFAULT_SIZE), true, &mut report)?;
-            report.record("sampler", sampler(path))?;
+            match sampler(path) {
+                Err(error) if unsafe { libc::geteuid() } != 0 => {
+                    report.record("sampler", skip(format!("skipped ({error:#})")))?;
+                }
+                result => report.record("sampler", result)?,
+            }
         }
     }
     Ok(report.exit_code())
@@ -119,7 +146,7 @@ fn scratch_checks(size: Option<u64>, views: bool, report: &mut Report<impl Write
     }
     #[cfg(not(feature = "fuse"))]
     {
-        let unavailable = || warn("skipped (build with --features fuse)");
+        let unavailable = || skip("skipped (build with --features fuse)");
         if size.is_some() {
             report.record("fuse", unavailable())?;
         }
@@ -131,10 +158,6 @@ fn scratch_checks(size: Option<u64>, views: bool, report: &mut Report<impl Write
 }
 
 fn missing_tools(tools: &[&str]) -> Option<String> {
-    // SAFETY: geteuid has no arguments or memory preconditions.
-    if unsafe { libc::geteuid() } != 0 {
-        return Some("skipped (requires root)".into());
-    }
     let paths = env::var_os("PATH").unwrap_or_default();
     let missing: Vec<_> = tools
         .iter()
@@ -147,7 +170,14 @@ fn missing_tools(tools: &[&str]) -> Option<String> {
             })
         })
         .collect();
-    (!missing.is_empty()).then(|| format!("skipped (missing {})", missing.join(", ")))
+    if !missing.is_empty() {
+        return Some(format!("skipped (missing {})", missing.join(", ")));
+    }
+    // SAFETY: geteuid has no arguments or memory preconditions.
+    if unsafe { libc::geteuid() } != 0 {
+        return Some("skipped (requires root)".into());
+    }
+    None
 }
 
 fn confirm_standby(answer: &mut Option<bool>) -> io::Result<bool> {
@@ -190,14 +220,17 @@ fn sampler(path: &Path) -> Outcome {
     let hottest = present
         .into_iter()
         .map(|drive| {
-            let bytes = heat.history.get(&drive.serial).into_iter().flatten().fold(
-                0u64,
-                |total, sample| {
+            let bytes = heat
+                .history
+                .get(&drive.serial)
+                .into_iter()
+                .flatten()
+                .filter_map(|sample| sample.as_ref())
+                .fold(0u64, |total, sample| {
                     total
                         .saturating_add(sample.read)
                         .saturating_add(sample.written)
-                },
-            );
+                });
             (drive, bytes)
         })
         .max_by_key(|(drive, bytes)| (*bytes, std::cmp::Reverse(drive.name.as_str())))
@@ -234,15 +267,25 @@ mod tests {
             failed: false,
         };
         report.record("standby", ok("awake in 1.20 s"))?;
-        report.record("smart", warn("skipped (missing smartctl)"))?;
+        report.record("smart", skip("skipped (missing smartctl)"))?;
+        report.record("sleep-hold", warn("empty root cache"))?;
         assert_eq!(report.exit_code(), ExitCode::SUCCESS);
         report.record("fuse", Err(anyhow::anyhow!("checksum\nmismatch")))?;
         report.record("sampler", ok("source /proc/diskstats"))?;
         assert_eq!(report.exit_code(), ExitCode::FAILURE);
         assert_eq!(
             String::from_utf8(bytes)?,
-            "standby awake in 1.20 s ok\nsmart skipped (missing smartctl) warn\nfuse checksum mismatch fail\nsampler source /proc/diskstats ok\n"
+            "standby awake in 1.20 s ok\nsmart skipped (missing smartctl) skip\nsleep-hold empty root cache warn\nfuse checksum mismatch fail\nsampler source /proc/diskstats ok\n"
         );
         Ok(())
+    }
+
+    #[test]
+    fn missing_tool_message_names_the_tool_and_skips() {
+        let reason = missing_tools(&["hddctl-selftest-definitely-missing"]).unwrap();
+        assert_eq!(
+            reason,
+            "skipped (missing hddctl-selftest-definitely-missing)"
+        );
     }
 }

@@ -1,6 +1,6 @@
-use super::{Outcome, Report, args, confirm_standby, missing_tools, ok, warn};
+use super::{Outcome, Report, args, confirm_standby, missing_tools, ok, skip, warn};
 use crate::devices::{Block, Linux, Spin, checked, parse_spin};
-use crate::doctor::Level;
+use super::Level;
 use crate::pool::{Drive, Pool, matching_disk, merge_mount, mounted_readable_drive};
 use anyhow::{Context, Result, ensure};
 use serde_json::Value;
@@ -28,7 +28,7 @@ pub(super) fn standby(
         report,
         |disk| {
             if name.is_none() && !confirm_standby(confirmation)? {
-                return warn("skipped (standby was not confirmed; use --yes)");
+                return skip("skipped (standby was not confirmed; use --yes)");
             }
             let initial = spin(disk)?;
             if initial == Spin::Standby {
@@ -78,7 +78,7 @@ fn per_disk(
     mut test: impl FnMut(&Block) -> Outcome,
 ) -> Result<()> {
     if let Some(reason) = missing_tools(tools) {
-        return Ok(report.record(check, warn(reason))?);
+        return Ok(report.record(check, skip(reason))?);
     }
     let inventory = || -> Result<_> {
         let pool = Pool::load(path)?;
@@ -95,7 +95,7 @@ fn per_disk(
         Err(error) => return Ok(report.record(check, Err(error))?),
     };
     if drives.is_empty() {
-        return Ok(report.record(check, warn("skipped (no configured disks)"))?);
+        return Ok(report.record(check, skip("skipped (no configured disks)"))?);
     }
     let mut tested = HashSet::new();
     for drive in drives {
@@ -202,14 +202,14 @@ fn wake_read(disk: &Block) -> Result<Duration> {
 
 pub(super) fn sleep_hold(path: &Path, confirmation: &mut Option<bool>) -> Outcome {
     if let Some(reason) = missing_tools(&["hdparm", "lsblk", "timeout"]) {
-        return warn(reason);
+        return skip(reason);
     }
     let pool = Pool::load(path)?;
     let linux = Linux::default();
     let mounts = linux.mounts()?;
     let Some(mount) = merge_mount(&pool.merged, &mounts)?.filter(|entry| !entry.is_mergerfs())
     else {
-        return warn(format!(
+        return skip(format!(
             "skipped (start the built-in mount at {})",
             pool.merged.display()
         ));
@@ -234,13 +234,13 @@ pub(super) fn sleep_hold(path: &Path, confirmation: &mut Option<bool>) -> Outcom
         }
     }
     if members.is_empty() {
-        return warn("skipped (no mounted physical pool disks)");
+        return skip("skipped (no mounted physical pool disks)");
     }
     let active = members
         .iter()
         .filter(|(_, _, state)| *state == Spin::Active);
     if active.clone().next().is_some() && !confirm_standby(confirmation)? {
-        return warn("skipped (standby was not confirmed; use --yes)");
+        return skip("skipped (standby was not confirmed; use --yes)");
     }
 
     // Prime the live pool's root cache only if every participant is already awake.

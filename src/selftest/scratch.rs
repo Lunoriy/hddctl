@@ -1,4 +1,4 @@
-use super::{Report, args, missing_tools, ok, transfer, warn};
+use super::{Report, args, missing_tools, ok, skip, transfer};
 use crate::devices::{Linux, checked};
 use crate::pool::{Drive, Pool};
 use crate::views;
@@ -39,10 +39,10 @@ pub(super) fn run(
     });
     if let Some(reason) = unavailable {
         if size.is_some() {
-            report.record("fuse", warn(&reason))?;
+            report.record("fuse", skip(&reason))?;
         }
         if check_views {
-            report.record("views", warn(reason))?;
+            report.record("views", skip(reason))?;
         }
         return Ok(());
     }

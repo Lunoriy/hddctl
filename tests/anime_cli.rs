@@ -135,7 +135,25 @@ fn selftest_hardware_checks_skip_cleanly_without_external_tools() {
         assert!(output.stderr.is_empty());
         let text = String::from_utf8(output.stdout).unwrap();
         assert_eq!(text.lines().count(), 1);
-        assert!(text.starts_with(&format!("{check} skipped")));
-        assert!(text.ends_with(" warn\n"));
+        assert!(text.starts_with(&format!("{check} skipped (missing ")));
+        assert!(text.ends_with(" skip\n"));
+    }
+    for check in ["fuse", "views"] {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_hddctl"))
+            .current_dir(temp.path())
+            .env("PATH", temp.path())
+            .args(["selftest", check])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(0));
+        assert!(output.stderr.is_empty());
+        let text = String::from_utf8(output.stdout).unwrap();
+        assert_eq!(text.lines().count(), 1);
+        if cfg!(feature = "fuse") {
+            assert!(text.starts_with(&format!("{check} skipped (missing ")));
+        } else {
+            assert!(text.starts_with(&format!("{check} skipped (build with --features fuse)")));
+        }
+        assert!(text.ends_with(" skip\n"));
     }
 }
