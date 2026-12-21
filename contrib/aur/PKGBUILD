@@ -1,7 +1,7 @@
 # Maintainer: Lunoriy <297418407+Lunoriy@users.noreply.github.com>
 
 pkgname=hddctl
-pkgver=0.4.0
+pkgver=0.5.0
 pkgrel=1
 pkgdesc="Manage a sleeping JBOD anime library on Linux"
 arch=('x86_64' 'aarch64')
@@ -18,7 +18,7 @@ optdepends=(
 )
 options=('!lto')
 source=("$pkgname-$pkgver.tar.gz::$url/releases/download/v$pkgver/$pkgname-$pkgver.tar.gz")
-sha256sums=('49fa5728bcc865a40b2b3067a8603f333acab521dfd2ec840172aab5e286ae0b')
+sha256sums=('fbf4f5fd4d9d2e0c4b3bbd4022c4149f7663674504b52cc3f954eb58e6bd9a83')
 
 build() {
   cd "$srcdir/$pkgname-$pkgver"
