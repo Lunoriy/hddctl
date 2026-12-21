@@ -104,6 +104,12 @@ fn write_file(file: &FileFinding, mut output: impl Write) -> io::Result<()> {
                 expected.label(),
                 detected.label()
             )?,
+            Problem::NoHeader { reason } => write!(output, " [no header: {reason}]")?,
+            Problem::ZeroDuration => write!(output, " [header duration zero]")?,
+            Problem::ShortDuration { duration_ms } => write!(
+                output,
+                " [header duration {duration_ms} ms is too short]"
+            )?,
         }
     }
     writeln!(output)

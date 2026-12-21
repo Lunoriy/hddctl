@@ -9,6 +9,7 @@ pub mod intake;
 pub mod integrity;
 pub mod migrate;
 mod io_stats;
+mod media;
 pub mod names;
 mod ntfy;
 pub mod playback;

@@ -2,9 +2,21 @@ use super::*;
 use std::ffi::CString;
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::ffi::OsStrExt;
+use std::sync::LazyLock;
 
-const MKV: &[u8] = b"\x1a\x45\xdf\xa3fake mkv";
-const MP4: &[u8] = b"\0\0\0\x18ftypisom\0\0\0\0isommp42";
+static MKV: LazyLock<Vec<u8>> = LazyLock::new(|| {
+    matroska_fixture(
+        1_440_000,
+        "V_MPEG4/ISO/AVC",
+        1920,
+        1080,
+        &["jpn", "eng"],
+        &["eng"],
+    )
+});
+static MP4: LazyLock<Vec<u8>> = LazyLock::new(|| {
+    mp4_fixture(1_380_000, b"hvc1", 1280, 720, &["jpn"], &["eng"])
+});
 
 const HIGH: &str = "[Group A] Fern - 01v2 [1080p][BluRay].mkv";
 const LOW: &str = "[Group B] Fern - 01 [720p][WEB-DL].mkv";
@@ -112,28 +124,28 @@ cat lsblk.json"#,
 fn reports_audit_checks_together_and_filters_each_check() -> Result<()> {
     let fixture = Fixture::new()?;
     for (disk, name, bytes) in [
-        (0, HIGH, MKV),
+        (0, HIGH, MKV.as_slice()),
         (0, EMPTY, &b""[..]),
         (0, "Fern.ass", &b""[..]),
-        (0, "Fern - 03.mp4", MP4),
-        (1, LOW, MKV),
-        (0, "Fern S02E13.mkv", MKV),
-        (1, "Fern Season 2 - 15.mkv", MKV),
-        (1, WRONG_MKV, MP4),
-        (1, WRONG_MP4, MKV),
-        (1, PART, MKV),
-        (1, TMP, MKV),
-        (1, MARKER, MKV),
-        (0, "[Group B] Fern - OVA 01.mkv", MKV),
-        (0, "Fern S02E14 [SP].mkv", MKV),
-        (1, "Fern Season 2 - NCOP01.mkv", MKV),
-        (0, "Fern S00E22.mkv", MKV),
-        (0, "[Group A] Moss - 01 [1080p].mkv", MKV),
-        (0, "[Group B] Moss - 01 [1080p].mkv", MKV),
-        (0, "Moss - 03v2.mkv", MKV),
-        (1, "Moss - 03v2.mkv", MKV),
-        (2, "Moss - 02.mkv", MKV),
-        (2, SLEEPING_WRONG, MP4),
+        (0, "Fern - 03.mp4", MP4.as_slice()),
+        (1, LOW, MKV.as_slice()),
+        (0, "Fern S02E13.mkv", MKV.as_slice()),
+        (1, "Fern Season 2 - 15.mkv", MKV.as_slice()),
+        (1, WRONG_MKV, MP4.as_slice()),
+        (1, WRONG_MP4, MKV.as_slice()),
+        (1, PART, MKV.as_slice()),
+        (1, TMP, MKV.as_slice()),
+        (1, MARKER, MKV.as_slice()),
+        (0, "[Group B] Fern - OVA 01.mkv", MKV.as_slice()),
+        (0, "Fern S02E14 [SP].mkv", MKV.as_slice()),
+        (1, "Fern Season 2 - NCOP01.mkv", MKV.as_slice()),
+        (0, "Fern S00E22.mkv", MKV.as_slice()),
+        (0, "[Group A] Moss - 01 [1080p].mkv", MKV.as_slice()),
+        (0, "[Group B] Moss - 01 [1080p].mkv", MKV.as_slice()),
+        (0, "Moss - 03v2.mkv", MKV.as_slice()),
+        (1, "Moss - 03v2.mkv", MKV.as_slice()),
+        (2, "Moss - 02.mkv", MKV.as_slice()),
+        (2, SLEEPING_WRONG, MP4.as_slice()),
     ] {
         fixture.file(disk, name, bytes)?;
     }
@@ -162,7 +174,7 @@ fn reports_audit_checks_together_and_filters_each_check() -> Result<()> {
     assert_eq!(text.matches(HIGH).count(), 1, "{text}");
     assert_eq!(text.matches(LOW).count(), 1, "{text}");
     assert_eq!(text.matches(EMPTY).count(), 1, "{text}");
-    assert!(!text.contains(SLEEPING_WRONG), "{text}");
+    assert!(text.contains(SLEEPING_WRONG), "{text}");
 
     let flags = [
         "--missing",
@@ -277,7 +289,8 @@ fn reports_audit_checks_together_and_filters_each_check() -> Result<()> {
     let fixable = String::from_utf8(fixture.command(&["--fixable"])?)?;
     assert!(fixable.contains("S01E01 [duplicate] [upgrade candidates]"));
     assert!(fixable.contains("container mismatch"));
-    for excluded in ["Storage", "missing 2", "Specials", "Cold"] {
+    assert!(fixable.contains(SLEEPING_WRONG));
+    for excluded in ["Storage", "missing 2", "Specials"] {
         assert!(!fixable.contains(excluded), "{fixable}");
     }
     let missing_and_fixable = String::from_utf8(fixture.command(&["--missing", "--fixable"])?)?;
@@ -293,11 +306,15 @@ fn reports_audit_checks_together_and_filters_each_check() -> Result<()> {
 #[test]
 fn old_catalog_supports_filename_checks_until_an_awake_rescan_caches_headers() -> Result<()> {
     let fixture = Fixture::new()?;
-    fixture.file(0, "Fern - 01.mkv", MKV)?;
-    fixture.file(0, "Fern - 03.mkv", MP4)?;
+    fixture.file(0, "Fern - 01.mkv", MKV.as_slice())?;
+    fixture.file(0, "Fern - 03.mkv", MP4.as_slice())?;
     fixture.scan()?;
     let conn = rusqlite::Connection::open(&fixture.pool.catalog)?;
-    conn.execute_batch("ALTER TABLE files DROP COLUMN container_header; PRAGMA user_version = 5;")?;
+    conn.execute_batch(
+        "ALTER TABLE files DROP COLUMN container_header;
+         ALTER TABLE files DROP COLUMN header_json;
+         PRAGMA user_version = 5;",
+    )?;
     drop(conn);
     let before = fs::read(&fixture.pool.catalog)?;
     let text = String::from_utf8(fixture.command(&["--missing", "--broken"])?)?;
@@ -312,6 +329,40 @@ fn old_catalog_supports_filename_checks_until_an_awake_rescan_caches_headers() -
     let text = String::from_utf8(fixture.command(&["--broken"])?)?;
     assert!(text.contains("container mismatch"), "{text}");
     assert!(!text.contains("headers unavailable"), "{text}");
+    Ok(())
+}
+
+#[test]
+fn audit_reports_stored_header_problems_without_branch_paths_or_waking() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let zero = matroska_fixture(0, "V_MPEG4/ISO/AVC", 1920, 1080, &["jpn"], &[]);
+    let short = matroska_fixture(5_000, "V_MPEG4/ISO/AVC", 1920, 1080, &["jpn"], &[]);
+    let truncated = matroska_fixture(1_440_000, "V_MPEG4/ISO/AVC", 1920, 1080, &["jpn"], &[]);
+    fixture.file(0, "Hot - 01.mkv", &zero)?;
+    fixture.file(0, "Short - 01.mkv", &short)?;
+    fixture.file(0, "Broken - 01.mkv", &truncated[..12])?;
+    fixture.file(0, "Empty - 01.mkv", &[])?;
+    fixture.file(2, "Cold - 01.mkv", &zero)?;
+    fixture.scan()?;
+    for mount in &fixture.mounts {
+        fs::remove_dir_all(mount)?;
+    }
+    let text = String::from_utf8(fixture.command(&["--broken"])?)?;
+    assert!(text.contains("d3 [skipped, disk asleep]"), "{text}");
+    for expected in [
+        "Hot - 01.mkv",
+        "[header duration zero]",
+        "Short - 01.mkv",
+        "[header duration 5000 ms is too short]",
+        "Broken - 01.mkv",
+        "[no header: unreadable header",
+        "Empty - 01.mkv",
+        "[no header: empty file]",
+        "Cold - 01.mkv",
+    ] {
+        assert!(text.contains(expected), "{expected:?} missing from\n{text}");
+    }
+    assert!(!fixture.temp.path().join("probed").exists());
     Ok(())
 }
 

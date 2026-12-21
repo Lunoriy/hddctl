@@ -7,6 +7,7 @@ pub(crate) use container::Container;
 use self::filename::Filename;
 use crate::catalog::{AuditFile, AuditInventory, Catalog};
 use crate::devices::{Linux, Spin};
+use crate::media::{HeaderRecord, HeaderStatus};
 use crate::names::{self, Episode, Release};
 use crate::pool::{Pool, matching_disk};
 use crate::report::{self, EpisodeRange, path_text, release_rank};
@@ -131,6 +132,13 @@ enum Problem {
     ContainerMismatch {
         expected: Container,
         detected: Container,
+    },
+    NoHeader {
+        reason: String,
+    },
+    ZeroDuration,
+    ShortDuration {
+        duration_ms: u64,
     },
 }
 
@@ -283,9 +291,10 @@ impl ShowInventory {
         let mismatch = expected
             .zip(detected)
             .filter(|(expected, detected)| expected != detected);
+        let record = row.header_record.as_deref().and_then(HeaderRecord::from_json);
         let usable = row.size != 0 && !name.incomplete && mismatch.is_none();
         let mut problems = Vec::new();
-        if options.broken && notice.skipped.is_none() {
+        if options.broken {
             if name.incomplete {
                 problems.push(Problem::Incomplete);
             }
@@ -295,8 +304,39 @@ impl ShowInventory {
             if let Some((expected, detected)) = mismatch {
                 problems.push(Problem::ContainerMismatch { expected, detected });
             }
-            if row.size != 0 && !name.incomplete && expected.is_some() && detected.is_none() {
-                notice.headers_unavailable += 1;
+            if expected.is_some() {
+                match (&row.header_record, record.as_ref()) {
+                    (None, _) => {
+                        if row.size != 0 && !name.incomplete {
+                            notice.headers_unavailable += 1;
+                        }
+                    }
+                    (Some(_), None) => problems.push(Problem::NoHeader {
+                        reason: "invalid stored header".into(),
+                    }),
+                    (Some(_), Some(record)) => match record.status {
+                        HeaderStatus::NoHeader => problems.push(Problem::NoHeader {
+                            reason: record
+                                .reason
+                                .clone()
+                                .unwrap_or_else(|| "no header".into()),
+                        }),
+                        HeaderStatus::Ok => match record.header.as_ref() {
+                            Some(header) => {
+                                if header.duration_ms == 0 {
+                                    problems.push(Problem::ZeroDuration);
+                                } else if header.duration_ms < 10_000 {
+                                    problems.push(Problem::ShortDuration {
+                                        duration_ms: header.duration_ms,
+                                    });
+                                }
+                            }
+                            None => problems.push(Problem::NoHeader {
+                                reason: "missing header data".into(),
+                            }),
+                        },
+                    },
+                }
             }
         }
         if let Some(special) = &name.special {

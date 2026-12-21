@@ -14,6 +14,7 @@ pub(crate) use views::ViewFile;
 
 use crate::audit::Container;
 use crate::devices::open_beneath;
+use crate::media::{self, HeaderRecord};
 use crate::names::{self, Episode, MAX_EPISODE};
 use crate::playback::habit::{LocalTime, Sample};
 use crate::pool::{Drive, Pool};
@@ -321,21 +322,23 @@ pub(crate) fn file_upsert(
     path: &Path,
     metadata: &Metadata,
     header: Option<&str>,
+    header_json: Option<&str>,
     studio: Option<&str>,
 ) -> Result<()> {
     let release = names::parse(path);
     let release = release.as_ref();
     let group = release.and_then(|release| release.group.as_deref());
     conn.execute(
-        "INSERT INTO files (serial, path, show, episode, size, mtime, mtime_nsec, show_key, season, filename_key, release_group, group_key, studio, container_header)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+        "INSERT INTO files (serial, path, show, episode, size, mtime, mtime_nsec, show_key, season, filename_key, release_group, group_key, studio, container_header, header_json)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
          ON CONFLICT(serial, path) DO UPDATE SET
              show = excluded.show, episode = excluded.episode, size = excluded.size,
              mtime = excluded.mtime, mtime_nsec = excluded.mtime_nsec,
              show_key = excluded.show_key, season = excluded.season,
              filename_key = excluded.filename_key, release_group = excluded.release_group,
              group_key = excluded.group_key, studio = excluded.studio,
-             container_header = excluded.container_header",
+             container_header = COALESCE(excluded.container_header, files.container_header),
+             header_json = COALESCE(excluded.header_json, files.header_json)",
         params![
             serial,
             path.as_os_str().as_bytes(),
@@ -353,6 +356,7 @@ pub(crate) fn file_upsert(
                 .map(str::trim)
                 .filter(|studio| !studio.is_empty()),
             header,
+            header_json,
         ],
     )?;
     Ok(())
@@ -601,8 +605,13 @@ impl Catalog {
             } else {
                 "NULL"
             };
+            let record_column = if headers && version >= 8 {
+                "header_json"
+            } else {
+                "NULL"
+            };
             let mut query = tx.prepare(&format!(
-                "SELECT serial, path, size, {header_column} FROM files ORDER BY serial, path"
+                "SELECT serial, path, size, {header_column}, {record_column} FROM files ORDER BY serial, path"
             ))?;
             query
                 .query_map([], |row| {
@@ -611,6 +620,7 @@ impl Catalog {
                         path: path_from(row.get(1)?),
                         size: row.get(2)?,
                         header: row.get(3)?,
+                        header_record: row.get(4)?,
                     })
                 })?
                 .collect::<rusqlite::Result<_>>()?
@@ -711,6 +721,7 @@ impl Catalog {
             node: CatalogNode,
             metadata: Metadata,
             header: Option<&'static str>,
+            header_json: String,
             studio: Option<String>,
         }
         let tx = self
@@ -735,15 +746,23 @@ impl Catalog {
             } else {
                 None
             };
-            let header = if metadata.file_type().is_file()
-                && metadata.len() > 0
-                && Container::expected(&path).is_some()
-            {
-                open_beneath(&root_fd, &path)
-                    .and_then(Container::read)
-                    .ok()
+            let (header, header_json) = if metadata.file_type().is_file() {
+                let (signature, record) = if Container::expected(&path).is_none() {
+                    (None, HeaderRecord::no_header("not a video file"))
+                } else if metadata.len() == 0 {
+                    (Some("unknown"), HeaderRecord::no_header("empty file"))
+                } else {
+                    match open_beneath(&root_fd, &path) {
+                        Ok(mut file) => media::inspect_open(&mut file, &path),
+                        Err(error) => (
+                            Some("unknown"),
+                            HeaderRecord::no_header(format!("open failed: {error}")),
+                        ),
+                    }
+                };
+                (signature, record.to_json())
             } else {
-                None
+                (None, HeaderRecord::no_header("not a video file").to_json())
             };
             let studio = xattr::get(entry.path(), views::STUDIO_XATTR)
                 .ok()
@@ -753,6 +772,7 @@ impl Catalog {
                 node: CatalogNode::from_metadata(&path, &metadata, target.as_deref()),
                 metadata,
                 header,
+                header_json,
                 studio,
             });
         }
@@ -809,6 +829,7 @@ impl Catalog {
                     &entry.node.path,
                     &entry.metadata,
                     entry.header,
+                    Some(&entry.header_json),
                     entry.studio.as_deref(),
                 )?;
             }
@@ -906,8 +927,19 @@ fn backfill_nodes(tx: &rusqlite::Transaction<'_>) -> Result<()> {
     Ok(())
 }
 
+fn has_column(tx: &rusqlite::Transaction<'_>, table: &str, column: &str) -> Result<bool> {
+    let mut query = tx.prepare("SELECT name FROM pragma_table_info(?1)")?;
+    let rows = query.query_map([table], |row| row.get::<_, String>(0))?;
+    for row in rows {
+        if row? == column {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 fn migrate(db: &mut Connection) -> Result<()> {
-    const VERSION: u32 = 7;
+    const VERSION: u32 = 8;
     let version: u32 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
     ensure!(
         version <= VERSION,
@@ -1010,6 +1042,9 @@ fn migrate(db: &mut Connection) -> Result<()> {
         tx.execute_batch(NODES_SCHEMA)?;
         backfill_nodes(&tx)?;
     }
+    if version < 8 && !has_column(&tx, "files", "header_json")? {
+        tx.execute_batch("ALTER TABLE files ADD COLUMN header_json TEXT;")?;
+    }
     tx.pragma_update(None, "user_version", VERSION)?;
     tx.commit()?;
     Ok(())
@@ -1026,6 +1061,7 @@ pub(crate) struct AuditFile {
     pub path: PathBuf,
     pub size: u64,
     pub header: Option<String>,
+    pub header_record: Option<String>,
 }
 
 pub(crate) struct AuditInventory {
