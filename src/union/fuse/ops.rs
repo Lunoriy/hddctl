@@ -23,7 +23,7 @@ impl Filesystem for PoolFs {
         let Some(path) = self.inodes.path(ino).map(std::path::PathBuf::from) else {
             return reply.error(libc::ENOENT);
         };
-        let (branch, _, _) = match self.find_metadata(&path) {
+        let (branch, _, _) = match self.find_node(&path) {
             Ok(found) => found,
             Err(code) => return reply.error(code),
         };
@@ -110,6 +110,17 @@ impl Filesystem for PoolFs {
         reply: ReplyEmpty,
     ) {
         self.rename_inner(req, parent, name, newparent, newname, flags, reply);
+    }
+
+    fn link(
+        &mut self,
+        req: &Request<'_>,
+        ino: u64,
+        newparent: u64,
+        newname: &OsStr,
+        reply: ReplyEntry,
+    ) {
+        self.link_inner(req, ino, newparent, newname, reply);
     }
 
     fn open(&mut self, req: &Request<'_>, ino: u64, flags: i32, reply: ReplyOpen) {

@@ -41,6 +41,8 @@ pub struct FuseSettings {
     pub wake_on_open: bool,
     #[serde(default = "default_wake_timeout_seconds")]
     pub wake_timeout_seconds: u32,
+    #[serde(default)]
+    pub rescan_hour: Option<u8>,
 }
 
 impl Default for FuseSettings {
@@ -52,6 +54,7 @@ impl Default for FuseSettings {
             hide_branches: true,
             wake_on_open: false,
             wake_timeout_seconds: default_wake_timeout_seconds(),
+            rescan_hour: None,
         }
     }
 }
@@ -92,6 +95,8 @@ pub struct Pool {
     pub view_studios: BTreeMap<String, String>,
     #[serde(default)]
     pub fuse: FuseSettings,
+    #[serde(default)]
+    pub catalog_rescan_hour: Option<u8>,
     #[serde(default)]
     pub drives: Vec<Drive>,
 }
@@ -180,6 +185,10 @@ impl Pool {
             "[fuse] wake_timeout_seconds must be positive"
         );
         ensure!(
+            self.rescan_hour().is_none_or(|hour| hour <= 23),
+            "rescan_hour must be between 0 and 23"
+        );
+        ensure!(
             (1..=60).contains(&self.habit_lead_minutes),
             "habit_lead_minutes must be between 1 and 60"
         );
@@ -248,6 +257,10 @@ impl Pool {
             paths.push(&drive.mount);
         }
         Ok(())
+    }
+
+    pub fn rescan_hour(&self) -> Option<u8> {
+        self.fuse.rescan_hour.or(self.catalog_rescan_hour)
     }
 
     pub fn drive(&self, name: &str) -> Result<&Drive> {

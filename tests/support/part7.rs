@@ -192,6 +192,13 @@ fn fuse_pool_keeps_each_show_on_one_ext4_disk_when_free_space_changes() -> Resul
     fs::create_dir(merged.join("anime/Frieren"))?;
     fs::write(merged.join("anime/Frieren/01.mkv"), b"first")?;
     assert_eq!(fs::read(d1.join("anime/Frieren/01.mkv"))?, b"first");
+    let listed: std::collections::BTreeSet<_> = fs::read_dir(merged.join("anime/Frieren"))?
+        .map(|entry| entry.map(|entry| entry.file_name()))
+        .collect::<std::io::Result<_>>()?;
+    ensure!(
+        listed.contains(OsStr::new("01.mkv")),
+        "readdir did not show the new file before any rescan: {listed:?}"
+    );
 
     command_ok(
         Command::new("fallocate")
@@ -248,6 +255,22 @@ fn fuse_pool_keeps_each_show_on_one_ext4_disk_when_free_space_changes() -> Resul
     let error = File::create(merged.join("anime/Frieren/full.mkv"))
         .expect_err("full show disk accepted a create");
     assert_eq!(error.raw_os_error(), Some(libc::ENOSPC));
+    let listed: std::collections::BTreeSet<_> = fs::read_dir(merged.join("anime/Frieren"))?
+        .map(|entry| entry.map(|entry| entry.file_name()))
+        .collect::<std::io::Result<_>>()?;
+    ensure!(
+        !listed.contains(OsStr::new("full.mkv")),
+        "failed create left an entry in readdir: {listed:?}"
+    );
+    let pool = Pool::load(&config)?;
+    let snapshot = Catalog::open_read_only(&pool.catalog)?.snapshot()?;
+    ensure!(
+        snapshot
+            .files
+            .iter()
+            .all(|file| file.path != Path::new("anime/Frieren/full.mkv")),
+        "failed create left a row in the catalog"
+    );
     let error = fs::create_dir(merged.join("anime/Frieren/Season 3"))
         .expect_err("full show disk accepted mkdir");
     assert_eq!(error.raw_os_error(), Some(libc::ENOSPC));

@@ -27,13 +27,15 @@ Copy `pool.example.toml` to `pool.toml` and list each disk by serial. Relative p
 
 ## FUSE settings
 
-For the built-in FUSE pool, set `[fuse]` keys `enabled`, `allocation`, `read_only`, `hide_branches`, `wake_on_open`, and `wake_timeout_seconds`. Then mount it with `hddctl --config pool.toml mount`.
+For the built-in FUSE pool, set `[fuse]` keys `enabled`, `allocation`, `read_only`, `hide_branches`, `wake_on_open`, `wake_timeout_seconds`, and `rescan_hour`. Then mount it with `hddctl --config pool.toml mount`.
 
 The defaults are `enabled = false`, `allocation = "most-free"`, `read_only = false`, and `hide_branches = true`.
 
 - `allocation = "show"` places each new `category/show` directory on the disk with the most available space. New files and subdirectories under that show use its disk. Loose files still use most-free placement. The mount logs each new pin and returns `ENOSPC` if the pinned disk is full.
 - `hddctl migrate --dry-run` plans the change from mergerfs to this built-in pool. It reads the current mergerfs mount options from `/proc/mounts` and uses `[fuse] allocation = "show"` as the target placement rule. The plan never edits `pool.toml`; it lists the write as a step with a rollback note. `hddctl migrate --apply --yes` executes the moves through branch paths and keeps the mergerfs mount untouched. Its journal is `/var/lib/hddctl/migrate-journal.json`; set `HDDCTL_MIGRATE_JOURNAL` to use another path. `minfreespace` from the mergerfs options is the minimum free space kept on each target disk.
-- `wake_on_open` defaults to `false`. When enabled, opening a file visible in the FUSE metadata cache wakes its disk as needed. Directory listings remain passive. `wake_timeout_seconds` must be positive and defaults to `30`. An open returns `EIO` if the disk fails to become ready in time.
+- Browsing (`readdir`, `lookup`, `getattr`, `readlink`, `access`) is answered from the SQLite catalog and does not touch branch paths. Writes through the pool update the catalog in the same SQLite transaction and roll back on failure.
+- `wake_on_open` defaults to `false`. When enabled, `open()` of a file wakes only that file's disk. Metadata and directory listings remain passive. `wake_timeout_seconds` must be positive and defaults to `30`. An open returns `EIO` if the disk fails to become ready in time.
+- `rescan_hour` is optional, range `0` to `23`, and off when unset. Setting it makes `hddctl mount --install-systemd` install and enable `hddctl-rescan.timer`, which runs `hddctl catalog rescan` once a night at that hour. The top-level key `catalog_rescan_hour` is also accepted.
 
 ## Drives
 

@@ -106,6 +106,10 @@ fn mount_install_and_remove_systemd_unit() -> Result<()> {
     let stdout = String::from_utf8(success(output)?)?;
     let unit = unit_dir.join("hddctl-pool.service");
     ensure!(
+        !unit_dir.join("hddctl-rescan.timer").exists(),
+        "rescan timer was installed without rescan_hour"
+    );
+    ensure!(
         stdout.contains(&format!("Wrote {}", unit.display())),
         "install did not report the written unit: {stdout}"
     );

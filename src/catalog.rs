@@ -1,7 +1,9 @@
+mod rescan;
 mod safety;
 mod search;
 mod telemetry;
 mod views;
+pub use rescan::run as rescan;
 pub(crate) use safety::{Progress, VerificationFile};
 pub use search::{find, shelf_list};
 pub(crate) use telemetry::{IoInterval, PlaybackInterval, SmartAttribute, SmartSample};
@@ -17,8 +19,8 @@ use crate::playback::habit::{LocalTime, Sample};
 use crate::pool::{Drive, Pool};
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
-use std::collections::{BTreeMap, HashSet};
-use std::fs::File;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs::{File, Metadata};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -95,6 +97,26 @@ const SAFETY_SCHEMA: &str = "
     CREATE TABLE playing_disks (serial TEXT PRIMARY KEY);
 ";
 
+const NODES_SCHEMA: &str = "
+    CREATE TABLE IF NOT EXISTS nodes (
+        serial TEXT NOT NULL,
+        path BLOB NOT NULL,
+        parent BLOB NOT NULL,
+        name BLOB NOT NULL,
+        kind INTEGER NOT NULL,
+        size INTEGER NOT NULL,
+        mtime INTEGER NOT NULL,
+        mtime_nsec INTEGER NOT NULL,
+        mode INTEGER NOT NULL,
+        uid INTEGER NOT NULL,
+        gid INTEGER NOT NULL,
+        nlink INTEGER NOT NULL,
+        target BLOB,
+        PRIMARY KEY (serial, path)
+    );
+    CREATE INDEX IF NOT EXISTS nodes_parent ON nodes (serial, parent);
+";
+
 const TELEMETRY_SCHEMA: &str = "
     CREATE TABLE smart_samples (
         serial TEXT NOT NULL, sampled_at INTEGER NOT NULL,
@@ -132,6 +154,223 @@ const TELEMETRY_SCHEMA: &str = "
 
 pub struct Catalog(Connection);
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NodeKind {
+    Directory,
+    File,
+    Symlink,
+    Other,
+}
+
+impl NodeKind {
+    fn code(self) -> i64 {
+        match self {
+            Self::Directory => 0,
+            Self::File => 1,
+            Self::Symlink => 2,
+            Self::Other => 3,
+        }
+    }
+
+    #[cfg(any(feature = "fuse", test))]
+    fn from_code(code: i64) -> Self {
+        match code {
+            0 => Self::Directory,
+            1 => Self::File,
+            2 => Self::Symlink,
+            _ => Self::Other,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct CatalogNode {
+    pub path: PathBuf,
+    pub parent: PathBuf,
+    pub name: Vec<u8>,
+    pub kind: NodeKind,
+    pub size: u64,
+    pub mtime: i64,
+    pub mtime_nsec: i64,
+    pub mode: u32,
+    pub uid: u32,
+    pub gid: u32,
+    pub nlink: u32,
+    pub target: Option<PathBuf>,
+}
+
+impl CatalogNode {
+    pub(crate) fn from_metadata(path: &Path, metadata: &Metadata, target: Option<&Path>) -> Self {
+        let file_type = metadata.file_type();
+        let kind = if file_type.is_dir() {
+            NodeKind::Directory
+        } else if file_type.is_file() {
+            NodeKind::File
+        } else if file_type.is_symlink() {
+            NodeKind::Symlink
+        } else {
+            NodeKind::Other
+        };
+        Self {
+            path: path.to_owned(),
+            parent: path.parent().unwrap_or_else(|| Path::new("")).to_owned(),
+            name: path
+                .file_name()
+                .map(|name| name.as_bytes().to_vec())
+                .unwrap_or_default(),
+            kind,
+            size: metadata.len(),
+            mtime: metadata.mtime(),
+            mtime_nsec: metadata.mtime_nsec(),
+            mode: metadata.mode() & 0o7777,
+            uid: metadata.uid(),
+            gid: metadata.gid(),
+            nlink: u32::try_from(metadata.nlink()).unwrap_or(u32::MAX),
+            target: target.map(Path::to_path_buf),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ScanReport {
+    pub new: usize,
+    pub changed: usize,
+    pub deleted: usize,
+    pub total: usize,
+}
+
+#[cfg(any(feature = "fuse", test))]
+fn node_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<CatalogNode> {
+    let path: Vec<u8> = row.get(0)?;
+    let parent: Vec<u8> = row.get(1)?;
+    let name: Vec<u8> = row.get(2)?;
+    let target: Option<Vec<u8>> = row.get(11)?;
+    Ok(CatalogNode {
+        path: path_from(path),
+        parent: path_from(parent),
+        name,
+        kind: NodeKind::from_code(row.get(3)?),
+        size: row.get(4)?,
+        mtime: row.get(5)?,
+        mtime_nsec: row.get(6)?,
+        mode: row.get(7)?,
+        uid: row.get(8)?,
+        gid: row.get(9)?,
+        nlink: row.get(10)?,
+        target: target.map(|bytes| std::ffi::OsString::from_vec(bytes).into()),
+    })
+}
+
+pub(crate) fn node_upsert(
+    conn: &Connection,
+    serial: &str,
+    node: &CatalogNode,
+) -> Result<()> {
+    conn.execute(
+        "INSERT INTO nodes (serial, path, parent, name, kind, size, mtime, mtime_nsec, mode, uid, gid, nlink, target)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+         ON CONFLICT(serial, path) DO UPDATE SET
+             parent = excluded.parent, name = excluded.name, kind = excluded.kind,
+             size = excluded.size, mtime = excluded.mtime, mtime_nsec = excluded.mtime_nsec,
+             mode = excluded.mode, uid = excluded.uid, gid = excluded.gid,
+             nlink = excluded.nlink, target = excluded.target",
+        params![
+            serial,
+            node.path.as_os_str().as_bytes(),
+            node.parent.as_os_str().as_bytes(),
+            node.name,
+            node.kind.code(),
+            node.size,
+            node.mtime,
+            node.mtime_nsec,
+            node.mode,
+            node.uid,
+            node.gid,
+            node.nlink,
+            node.target
+                .as_ref()
+                .map(|target| target.as_os_str().as_bytes()),
+        ],
+    )?;
+    Ok(())
+}
+
+#[cfg(feature = "fuse")]
+pub(crate) fn all_nodes(conn: &Connection, serial: &str) -> Result<Vec<CatalogNode>> {
+    let mut query = conn.prepare(
+        "SELECT path, parent, name, kind, size, mtime, mtime_nsec, mode, uid, gid, nlink, target
+         FROM nodes WHERE serial = ?1 ORDER BY path",
+    )?;
+    Ok(query
+        .query_map([serial], node_from_row)?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
+#[cfg(feature = "fuse")]
+pub(crate) fn node_delete(conn: &Connection, serial: &str, path: &Path) -> Result<()> {
+    conn.execute(
+        "DELETE FROM nodes WHERE serial = ?1 AND path = ?2",
+        params![serial, path.as_os_str().as_bytes()],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn file_upsert(
+    conn: &Connection,
+    serial: &str,
+    path: &Path,
+    metadata: &Metadata,
+    header: Option<&str>,
+    studio: Option<&str>,
+) -> Result<()> {
+    let release = names::parse(path);
+    let release = release.as_ref();
+    let group = release.and_then(|release| release.group.as_deref());
+    conn.execute(
+        "INSERT INTO files (serial, path, show, episode, size, mtime, mtime_nsec, show_key, season, filename_key, release_group, group_key, studio, container_header)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+         ON CONFLICT(serial, path) DO UPDATE SET
+             show = excluded.show, episode = excluded.episode, size = excluded.size,
+             mtime = excluded.mtime, mtime_nsec = excluded.mtime_nsec,
+             show_key = excluded.show_key, season = excluded.season,
+             filename_key = excluded.filename_key, release_group = excluded.release_group,
+             group_key = excluded.group_key, studio = excluded.studio,
+             container_header = excluded.container_header",
+        params![
+            serial,
+            path.as_os_str().as_bytes(),
+            release.map(|release| release.show.as_str()),
+            release.map(|release| release.episode.as_str()),
+            metadata.len(),
+            metadata.mtime(),
+            metadata.mtime_nsec(),
+            release.map(|release| names::show_key(&release.show)),
+            release.map(|release| release.season),
+            filename_key(path),
+            group,
+            group.map(names::show_key),
+            studio
+                .map(str::trim)
+                .filter(|studio| !studio.is_empty()),
+            header,
+        ],
+    )?;
+    Ok(())
+}
+
+#[cfg(feature = "fuse")]
+pub(crate) fn file_delete(conn: &Connection, serial: &str, path: &Path) -> Result<()> {
+    conn.execute(
+        "DELETE FROM files WHERE serial = ?1 AND path = ?2",
+        params![serial, path.as_os_str().as_bytes()],
+    )?;
+    conn.execute(
+        "DELETE FROM file_hashes WHERE serial = ?1 AND path = ?2",
+        params![serial, path.as_os_str().as_bytes()],
+    )?;
+    Ok(())
+}
+
 impl Catalog {
     pub fn open_write(path: &Path) -> Result<Self> {
         let mut db = Connection::open(path).with_context(|| format!("open {}", path.display()))?;
@@ -146,6 +385,50 @@ impl Catalog {
         db.busy_timeout(Duration::from_secs(5))?;
         Ok(Self(db))
     }
+
+    #[cfg(feature = "fuse")]
+    pub(crate) fn with_transaction<T>(
+        &mut self,
+        f: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<T>,
+    ) -> Result<T> {
+        let tx = self
+            .0
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let value = f(&tx)?;
+        tx.commit()?;
+        Ok(value)
+    }
+
+    #[cfg(feature = "fuse")]
+    pub(crate) fn node(&self, serial: &str, path: &Path) -> Result<Option<CatalogNode>> {
+        let mut query = self.0.prepare_cached(
+            "SELECT path, parent, name, kind, size, mtime, mtime_nsec, mode, uid, gid, nlink, target
+             FROM nodes WHERE serial = ?1 AND path = ?2",
+        )?;
+        let mut rows = query.query_map(
+            params![serial, path.as_os_str().as_bytes()],
+            node_from_row,
+        )?;
+        match rows.next() {
+            Some(row) => Ok(Some(row?)),
+            None => Ok(None),
+        }
+    }
+
+    #[cfg(any(feature = "fuse", test))]
+    pub(crate) fn children(&self, serial: &str, parent: &Path) -> Result<Vec<CatalogNode>> {
+        let mut query = self.0.prepare_cached(
+            "SELECT path, parent, name, kind, size, mtime, mtime_nsec, mode, uid, gid, nlink, target
+             FROM nodes WHERE serial = ?1 AND parent = ?2 ORDER BY path",
+        )?;
+        Ok(query
+            .query_map(
+                params![serial, parent.as_os_str().as_bytes()],
+                node_from_row,
+            )?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
 
     pub fn cold_serials(path: &Path, idle_days: u32, now: i64) -> Result<HashSet<String>> {
         if !path.try_exists()? {
@@ -413,64 +696,123 @@ impl Catalog {
         root: &Path,
         validate_mount: impl Fn() -> Result<()>,
     ) -> Result<usize> {
+        Ok(self
+            .scan_diff(drive, root, validate_mount)?
+            .total)
+    }
+
+    pub(crate) fn scan_diff(
+        &mut self,
+        drive: &Drive,
+        root: &Path,
+        validate_mount: impl Fn() -> Result<()>,
+    ) -> Result<ScanReport> {
+        struct Scanned {
+            node: CatalogNode,
+            metadata: Metadata,
+            header: Option<&'static str>,
+            studio: Option<String>,
+        }
         let tx = self
             .0
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         validate_mount()?;
         ensure!(root.is_dir(), "{} is not a directory", root.display());
         let root_fd = File::open(root)?;
-        tx.execute("DELETE FROM files WHERE serial = ?1", [&drive.serial])?;
-        let mut count = 0;
+        let mut scanned = Vec::new();
+        for entry in WalkDir::new(root)
+            .follow_links(false)
+            .same_file_system(true)
         {
-            let mut insert = tx.prepare(
-                "INSERT INTO files (serial, path, show, episode, size, mtime, mtime_nsec, show_key, season, filename_key, release_group, group_key, studio, container_header)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
-            )?;
-            for entry in WalkDir::new(root)
-                .follow_links(false)
-                .same_file_system(true)
-            {
-                let entry = entry?;
-                if !entry.file_type().is_file() {
-                    continue;
-                }
-                let path = entry.path().strip_prefix(root)?;
-                let metadata = entry.metadata()?;
-                let header = if metadata.len() > 0 && Container::expected(path).is_some() {
-                    open_beneath(&root_fd, path).and_then(Container::read).ok()
-                } else {
-                    None
-                };
-                let release = names::parse(entry.path());
-                let release = release.as_ref();
-                let group = release.and_then(|release| release.group.as_deref());
-                let studio = xattr::get(entry.path(), views::STUDIO_XATTR)
-                    .ok()
-                    .flatten()
-                    .and_then(|bytes| String::from_utf8(bytes).ok());
-                insert.execute(params![
-                    drive.serial,
-                    path.as_os_str().as_bytes(),
-                    release.map(|release| release.show.as_str()),
-                    release.map(|release| release.episode.as_str()),
-                    metadata.len(),
-                    metadata.mtime(),
-                    metadata.mtime_nsec(),
-                    release.map(|release| names::show_key(&release.show)),
-                    release.map(|release| release.season),
-                    filename_key(entry.path()),
-                    group,
-                    group.map(names::show_key),
-                    studio
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|studio| !studio.is_empty()),
-                    header,
-                ])?;
-                count += 1;
+            let entry = entry?;
+            if entry.path() == root {
+                continue;
             }
+            let path = entry.path().strip_prefix(root)?.to_path_buf();
+            let metadata = std::fs::symlink_metadata(entry.path())?;
+            let target = if metadata.file_type().is_symlink() {
+                std::fs::read_link(entry.path()).ok()
+            } else {
+                None
+            };
+            let header = if metadata.file_type().is_file()
+                && metadata.len() > 0
+                && Container::expected(&path).is_some()
+            {
+                open_beneath(&root_fd, &path)
+                    .and_then(Container::read)
+                    .ok()
+            } else {
+                None
+            };
+            let studio = xattr::get(entry.path(), views::STUDIO_XATTR)
+                .ok()
+                .flatten()
+                .and_then(|bytes| String::from_utf8(bytes).ok());
+            scanned.push(Scanned {
+                node: CatalogNode::from_metadata(&path, &metadata, target.as_deref()),
+                metadata,
+                header,
+                studio,
+            });
         }
         validate_mount()?;
+        let mut old_files: HashMap<PathBuf, (u64, i64, i64)> = HashMap::new();
+        {
+            let mut query = tx.prepare(
+                "SELECT path, size, mtime, mtime_nsec FROM files WHERE serial = ?1",
+            )?;
+            let rows = query.query_map([&drive.serial], |row| {
+                Ok((
+                    path_from(row.get(0)?),
+                    row.get::<_, u64>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, i64>(3)?,
+                ))
+            })?;
+            for row in rows {
+                let (path, size, mtime, mtime_nsec) = row?;
+                old_files.insert(path, (size, mtime, mtime_nsec));
+            }
+        }
+        let mut report = ScanReport::default();
+        let mut new_files = HashSet::new();
+        for entry in &scanned {
+            if entry.node.kind != NodeKind::File {
+                continue;
+            }
+            new_files.insert(entry.node.path.clone());
+            let observed = (
+                entry.metadata.len(),
+                entry.metadata.mtime(),
+                entry.metadata.mtime_nsec(),
+            );
+            match old_files.get(&entry.node.path) {
+                None => report.new += 1,
+                Some(previous) if *previous != observed => report.changed += 1,
+                Some(_) => {}
+            }
+        }
+        report.deleted = old_files
+            .keys()
+            .filter(|path| !new_files.contains(*path))
+            .count();
+        report.total = new_files.len();
+        tx.execute("DELETE FROM nodes WHERE serial = ?1", [&drive.serial])?;
+        tx.execute("DELETE FROM files WHERE serial = ?1", [&drive.serial])?;
+        for entry in &scanned {
+            node_upsert(&tx, &drive.serial, &entry.node)?;
+            if entry.node.kind == NodeKind::File {
+                file_upsert(
+                    &tx,
+                    &drive.serial,
+                    &entry.node.path,
+                    &entry.metadata,
+                    entry.header,
+                    entry.studio.as_deref(),
+                )?;
+            }
+        }
         tx.execute(
             "DELETE FROM file_hashes WHERE serial = ?1 AND NOT EXISTS (
                  SELECT 1 FROM files WHERE files.serial = file_hashes.serial AND files.path = file_hashes.path
@@ -482,7 +824,7 @@ impl Catalog {
             [&drive.serial],
         )?;
         tx.commit()?;
-        Ok(count)
+        Ok(report)
     }
 }
 
@@ -497,8 +839,75 @@ fn path_from(bytes: Vec<u8>) -> PathBuf {
     std::ffi::OsString::from_vec(bytes).into()
 }
 
+fn backfill_nodes(tx: &rusqlite::Transaction<'_>) -> Result<()> {
+    let rows = {
+        let mut query =
+            tx.prepare("SELECT serial, path, size, mtime, mtime_nsec FROM files")?;
+        query
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    path_from(row.get(1)?),
+                    row.get::<_, u64>(2)?,
+                    row.get::<_, i64>(3)?,
+                    row.get::<_, i64>(4)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    let mut insert = tx.prepare(
+        "INSERT OR IGNORE INTO nodes (serial, path, parent, name, kind, size, mtime, mtime_nsec, mode, uid, gid, nlink, target)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0, 0, ?10, NULL)",
+    )?;
+    for (serial, path, size, mtime, mtime_nsec) in rows {
+        let mut current = PathBuf::new();
+        let components: Vec<_> = path.components().collect();
+        for (index, component) in components.iter().enumerate() {
+            current.push(component.as_os_str());
+            let directory = index + 1 < components.len();
+            let node = CatalogNode {
+                path: current.clone(),
+                parent: current
+                    .parent()
+                    .unwrap_or_else(|| Path::new(""))
+                    .to_owned(),
+                name: current
+                    .file_name()
+                    .map(|name| name.as_bytes().to_vec())
+                    .unwrap_or_default(),
+                kind: if directory {
+                    NodeKind::Directory
+                } else {
+                    NodeKind::File
+                },
+                size: if directory { 0 } else { size },
+                mtime,
+                mtime_nsec,
+                mode: if directory { 0o755 } else { 0o644 },
+                uid: 0,
+                gid: 0,
+                nlink: if directory { 2 } else { 1 },
+                target: None,
+            };
+            insert.execute(params![
+                serial,
+                node.path.as_os_str().as_bytes(),
+                node.parent.as_os_str().as_bytes(),
+                node.name,
+                node.kind.code(),
+                node.size,
+                node.mtime,
+                node.mtime_nsec,
+                node.mode,
+                node.nlink,
+            ])?;
+        }
+    }
+    Ok(())
+}
+
 fn migrate(db: &mut Connection) -> Result<()> {
-    const VERSION: u32 = 6;
+    const VERSION: u32 = 7;
     let version: u32 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
     ensure!(
         version <= VERSION,
@@ -596,6 +1005,10 @@ fn migrate(db: &mut Connection) -> Result<()> {
     }
     if version < 6 {
         tx.execute_batch("ALTER TABLE files ADD COLUMN container_header TEXT;")?;
+    }
+    if version < 7 {
+        tx.execute_batch(NODES_SCHEMA)?;
+        backfill_nodes(&tx)?;
     }
     tx.pragma_update(None, "user_version", VERSION)?;
     tx.commit()?;
@@ -810,6 +1223,37 @@ mod tests {
         assert_eq!(snapshot.scanned, HashSet::from(["S2".into()]));
         assert_eq!(catalog.scan(drive, &root, || Ok(()))?, 0);
         assert!(catalog.snapshot()?.files.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn rescan_reports_new_changed_and_deleted_files_and_indexes_directories() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().join("data");
+        fs::create_dir_all(root.join("anime/Show"))?;
+        fs::write(root.join("anime/Show/keep.mkv"), b"old")?;
+        fs::write(root.join("anime/Show/gone.mkv"), b"gone")?;
+        let pool = pool();
+        let drive = &pool.drives[0];
+        let mut catalog = Catalog::open_write(&dir.path().join("catalog"))?;
+        let first = catalog.scan_diff(drive, &root, || Ok(()))?;
+        assert_eq!((first.new, first.changed, first.deleted), (2, 0, 0));
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        fs::write(root.join("anime/Show/keep.mkv"), b"changed bytes")?;
+        fs::remove_file(root.join("anime/Show/gone.mkv"))?;
+        fs::create_dir_all(root.join("anime/New"))?;
+        fs::write(root.join("anime/New/new.mkv"), b"new")?;
+        let second = catalog.scan_diff(drive, &root, || Ok(()))?;
+        assert_eq!((second.new, second.changed, second.deleted), (1, 1, 1));
+        assert_eq!(second.total, 2);
+        let nodes = catalog.children(&drive.serial, Path::new("anime"))?;
+        let names: Vec<_> = nodes
+            .iter()
+            .map(|node| String::from_utf8_lossy(&node.name).into_owned())
+            .collect();
+        assert_eq!(names, ["New", "Show"]);
+        let children = catalog.children(&drive.serial, Path::new("anime/New"))?;
+        assert_eq!(children[0].kind, NodeKind::File);
         Ok(())
     }
 }

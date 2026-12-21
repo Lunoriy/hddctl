@@ -1,11 +1,12 @@
 use super::Layout;
+use crate::catalog::Catalog;
 use crate::devices::Linux;
 use crate::pool::{Drive, LinuxHost, Pool};
 use anyhow::{Context, Result, ensure};
 use fuser::{FileAttr, FileType, MountOption, Session};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::ffi::OsString;
-use std::fs::{self, File, Metadata};
+use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -24,12 +25,19 @@ pub(super) const ROOT: u64 = 1;
 pub(super) const TTL: Duration = Duration::ZERO;
 
 pub(super) struct BranchState {
-    pub(super) cache: HashMap<PathBuf, BTreeMap<OsString, Metadata>>,
     pub(super) was_mounted: bool,
     wake: Option<Arc<wake::Attempt>>,
 }
 
-type Files = Arc<Mutex<HashMap<u64, Arc<File>>>>;
+#[derive(Clone)]
+pub(super) struct OpenFile {
+    pub(super) file: Arc<File>,
+    pub(super) serial: String,
+    pub(super) relative: PathBuf,
+    pub(super) branch: usize,
+}
+
+type Files = Arc<Mutex<HashMap<u64, OpenFile>>>;
 
 #[derive(Clone)]
 pub(super) struct ListEntry {
@@ -56,6 +64,7 @@ pub(super) struct PoolFs {
     linux: Linux,
     wake_timeout: Option<Duration>,
     spin_up: wake::SpinUp,
+    pub(super) catalog: Catalog,
 }
 
 pub(super) struct Inodes {
@@ -86,13 +95,12 @@ impl Inodes {
 }
 
 impl PoolFs {
-    fn new(layout: Layout, pool: &Pool, linux: Linux, spin_up: wake::SpinUp) -> Self {
+    fn new(layout: Layout, pool: &Pool, linux: Linux, spin_up: wake::SpinUp) -> Result<Self> {
         let mounts = linux.mounts().unwrap_or_default();
         let branches = layout
             .branches
             .iter()
             .map(|branch| BranchState {
-                cache: HashMap::new(),
                 was_mounted: mounts.iter().any(|mount| mount.target == branch.root),
                 wake: None,
             })
@@ -101,7 +109,8 @@ impl PoolFs {
         let uid = unsafe { libc::geteuid() };
         // SAFETY: getegid takes no arguments and has no memory preconditions.
         let gid = unsafe { libc::getegid() };
-        Self {
+        let catalog = Catalog::open_write(&pool.catalog)?;
+        let mut filesystem = Self {
             layout,
             drives: pool.drives.clone(),
             inodes: Inodes::new(),
@@ -117,7 +126,27 @@ impl PoolFs {
                 .wake_on_open
                 .then(|| Duration::from_secs(u64::from(pool.fuse.wake_timeout_seconds))),
             spin_up,
+            catalog,
+        };
+        // Index awake branches at mount so an existing library appears without a manual scan.
+        // Sleeping branches are skipped without touching their branch paths.
+        for branch in 0..filesystem.layout.branches.len() {
+            if filesystem.is_passively_sleeping(branch)
+                || !filesystem.branch_available(branch)
+            {
+                continue;
+            }
+            let root = filesystem.layout.branches[branch].root.clone();
+            if !root.is_dir() {
+                continue;
+            }
+            let drive = filesystem.drives[branch].clone();
+            let name = filesystem.layout.branches[branch].name.clone();
+            if let Err(error) = filesystem.catalog.scan_diff(&drive, &root, || Ok(())) {
+                eprintln!("hddctl pool: could not index {name}: {error:#}");
+            }
         }
+        Ok(filesystem)
     }
 
     pub(super) fn root_attr(&self) -> FileAttr {
@@ -154,7 +183,7 @@ pub(super) fn mount(pool: &Pool) -> Result<()> {
         pool,
         Linux::default(),
         Arc::new(|disk| LinuxHost::default().spin_up(disk)),
-    );
+    )?;
     prepare_mountpoint(&pool.merged)?;
     let mut options = vec![
         MountOption::NoDev,
