@@ -9,6 +9,7 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         ca-certificates e2fsprogs hdparm mergerfs smartmontools util-linux \
     && rm -rf /var/lib/apt/lists/*
+COPY pool.example.toml /etc/hddctl/pool.toml
 COPY --from=build /src/target/release/hddctl /usr/local/bin/hddctl
 ENTRYPOINT ["hddctl"]
 CMD ["--help"]

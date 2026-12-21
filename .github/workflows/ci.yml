@@ -23,3 +23,52 @@ jobs:
         run: cargo build --release --locked
       - name: Check PKGBUILDs
         run: bash -n contrib/aur/PKGBUILD contrib/aur/hddctl-git/PKGBUILD
+
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build image
+        run: docker build -t hddctl:ci .
+      - name: Report image size
+        run: |
+          bytes=$(docker image inspect --format '{{.Size}}' hddctl:ci)
+          echo "hddctl:ci image size: ${bytes} bytes"
+          echo "### Docker image size: ${bytes} bytes" >> "$GITHUB_STEP_SUMMARY"
+      - name: Run version
+        run: docker run --rm hddctl:ci --version
+      - name: Run plan with example config
+        run: docker run --rm hddctl:ci --config /etc/hddctl/pool.toml plan
+
+  aur:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and install package on Arch
+        run: |
+          docker run --rm -v "$PWD:/repo:ro" archlinux:latest bash -euxo pipefail -c '
+            pacman -Syu --noconfirm base-devel rust curl
+            useradd -m builder
+            cp -a /repo /home/builder/hddctl
+            chown -R builder:builder /home/builder/hddctl
+            cd /home/builder/hddctl/contrib/aur
+            su builder -c "makepkg -f --nodeps" || {
+              echo "makepkg failed: source download, checksum, or build failed; see output above"
+              exit 1
+            }
+            pacman -U --noconfirm hddctl-*.pkg.tar.zst
+            hddctl --version
+          '
+
+  npm:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Check package contents
+        working-directory: contrib/npm
+        run: npm pack --dry-run
+      - name: Run launcher from release binary
+        run: HDDCTL_CACHE_DIR="$RUNNER_TEMP/hddctl-cache" node contrib/npm/bin/hddctl.js --version

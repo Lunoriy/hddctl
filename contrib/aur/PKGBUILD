@@ -16,7 +16,7 @@ optdepends=(
   'util-linux: lsblk and mount helpers'
   'smartmontools: SMART health reports'
 )
-source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
+source=("$pkgname-$pkgver.tar.gz::$url/releases/download/v$pkgver/$pkgname-$pkgver.tar.gz")
 sha256sums=('a38f31f9130f778c1af06a512edda4416c51bdf5c68176c33ffbe5865a466505')
 
 build() {
