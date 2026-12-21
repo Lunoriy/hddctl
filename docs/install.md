@@ -20,7 +20,9 @@ The image runs `hddctl` as its entrypoint. Add `-it` for the dashboard and repla
 
 ## npx
 
-No install step is needed. The launcher downloads the release binary for your platform into `~/.cache/hddctl` on first run.
+No install step is needed. The launcher runs on Node 18 or newer. It reads its version from the package, chooses the Linux x86_64 or arm64 binary, and fetches the binary and `SHA256SUMS` from the HTTPS release URL `https://github.com/Lunoriy/hddctl/releases/download/v<version>/`.
+
+Before it runs the binary or a cached copy, it checks the binary's SHA-256 against the `SHA256SUMS` entry for that asset and version. It refuses with a clear error if the entry is missing, the checksum does not match, or the platform is unsupported. The verified binary is cached in `~/.cache/hddctl` (or `HDDCTL_CACHE_DIR`).
 
 ```sh
 npx hddctl --config /etc/hddctl/pool.toml plan
@@ -29,7 +31,25 @@ npx hddctl --config /etc/hddctl/pool.toml plan
 ## Packages
 
 - AUR: `hddctl` tracks tagged releases, `hddctl-git` tracks `main`.
-- GitHub releases include Linux x86_64 and aarch64 binaries and source archives.
+- GitHub releases include Linux x86_64 and aarch64 binaries, source archives, `SHA256SUMS`, and its Sigstore bundle `SHA256SUMS.sigstore.json`.
+
+## Verify a release
+
+`SHA256SUMS` covers the two binaries, the `.tar.gz`, `.tar`, `.zip`, and `README.md.gz`. The release workflow signs it with cosign keyless signing through GitHub OIDC. Download `SHA256SUMS` and `SHA256SUMS.sigstore.json` from the release, then verify with cosign:
+
+```sh
+cosign verify-blob \
+  --bundle SHA256SUMS.sigstore.json \
+  --certificate-identity-regexp '^https://github\.com/Lunoriy/hddctl/\.github/workflows/release\.yml@refs/tags/v.*$' \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+  SHA256SUMS
+```
+
+Then verify the downloaded assets against the signed checksum file:
+
+```sh
+sha256sum --ignore-missing -c SHA256SUMS
+```
 
 ## systemd unit
 
