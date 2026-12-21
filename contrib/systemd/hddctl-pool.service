@@ -1,0 +1,16 @@
+[Unit]
+Description=hddctl built-in FUSE pool
+RequiresMountsFor=/mnt/anime/d1
+After=local-fs.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/hddctl --config /etc/hddctl/pool.toml mount
+ExecStop=/usr/bin/fusermount3 -u /srv/anime
+Restart=on-failure
+RestartSec=5
+KillMode=mixed
+# [fuse] read_only = false
+
+[Install]
+WantedBy=multi-user.target
