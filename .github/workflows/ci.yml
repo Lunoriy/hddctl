@@ -53,7 +53,7 @@ jobs:
           status=$?
           cat integration.log
           if [ "$status" -ne 0 ]; then
-            while IFS= read -r line; do echo "::error title=integration::$line"; done < <(grep -E 'panicked|FAILED|integration prerequisite|^test result|^error' integration.log || tail -n 20 integration.log)
+            while IFS= read -r line; do echo "::error title=integration::$line"; done < <(grep -E -i 'panicked|FAILED|Error:|integration prerequisite|^test result|^failures:|^----|^thread' integration.log || tail -n 40 integration.log)
           fi
           exit "$status"
 
