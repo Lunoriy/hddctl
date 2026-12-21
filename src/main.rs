@@ -58,6 +58,11 @@ enum Command {
     Selftest(selftest::Options),
     /// Update the catalog from a configured drive's mount.
     Scan { drive: String },
+    /// Manage the local catalog.
+    Catalog {
+        #[command(subcommand)]
+        command: CatalogCommand,
+    },
     /// Report what would be lost if a configured drive failed.
     Lose {
         drive: String,
@@ -164,6 +169,15 @@ enum Command {
     },
     /// Watch disk telemetry and file reads.
     Tui,
+}
+
+#[derive(Subcommand)]
+enum CatalogCommand {
+    /// Rescan awake drives. --full wakes standby drives and rescans them too.
+    Rescan {
+        #[arg(long)]
+        full: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -288,6 +302,11 @@ fn main() -> Result<ExitCode> {
             )? {
                 return Ok(ExitCode::FAILURE);
             }
+        }
+        Command::Catalog {
+            command: CatalogCommand::Rescan { full },
+        } => {
+            catalog::rescan(&config, full, io::stdout().lock())?;
         }
         Command::Lose { drive, json } => {
             let drive = config.drive(&drive)?;

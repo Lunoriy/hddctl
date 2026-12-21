@@ -113,11 +113,11 @@ impl PoolFs {
             .is_some_and(|attempt| attempt.pending())
     }
 
-    pub(super) fn is_sleeping(&self, branch: usize) -> bool {
+    pub(super) fn is_passively_sleeping(&self, branch: usize) -> bool {
         self.is_waking(branch)
             || self
                 .branch_disk(branch)
-                .is_some_and(|disk| self.linux.spin(&disk) == Spin::Standby)
+                .is_some_and(|disk| self.linux.passive_spin(&disk) == Spin::Standby)
     }
 
     pub(super) fn wake_attempt(&mut self, branch: usize) -> std::io::Result<Option<Arc<Attempt>>> {

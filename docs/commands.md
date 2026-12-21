@@ -6,7 +6,8 @@
 | --- | --- |
 | `plan` | Compare `pool.toml` with the live disks and merged view. |
 | `apply` | Mount disks, update mergerfs, and set standby timers. Needs root. `--dry-run` prints the plan; `--prepare SERIAL` confirms formatting a new disk. |
-| `mount` | Mount the built-in FUSE pool. `--install-systemd [--config PATH]` writes and enables the systemd unit; `--remove-systemd` disables and removes it. |
+| `mount` | Mount the built-in FUSE pool. `--install-systemd [--config PATH]` writes and enables the systemd unit plus the nightly rescan timer when `[fuse] rescan_hour` is set; `--remove-systemd` disables and removes them. |
+| `catalog rescan [--full]` | Scan mounted branches into the catalog and print new, changed, and deleted files per disk. The default skips sleeping disks and keeps their catalog entries; `--full` wakes them first. |
 | `doctor` | Print a read-only checklist of configured disks, mergerfs, the pool mount, and config errors. |
 | `selftest [--yes] [standby [DRIVE] \| smart [DRIVE] \| fuse \| views \| sampler \| sleep-hold]` | Exercise disk standby, SMART, the built-in pool, views, sampling, and sleep hold with one status line per check. Needs root for hardware, loop, and FUSE checks; other checks print `skip` and the command exits zero. `--yes` confirms standby transitions. |
 | `watch` | Follow reads on the merged view and run playback tasks. `--play PATH` plays a file through the binge cache; `--player PROGRAM` sets the player (default `mpv`). |
@@ -22,6 +23,14 @@
 | `tui` | Open the dashboard. |
 
 Also available: `scan`, `verify`, `dupes`, `gaps`, `set-count`, `crc check`, `shelf list`, `wake SHOW`, `shelve DRIVE`, `fans`, `temp`, `temp --hottest`.
+
+## Catalog-first FUSE pool
+
+The built-in FUSE pool answers `readdir`, `lookup`, `getattr`, `readlink`, and `access` from the SQLite catalog. Browsing the pool root, show folders, or files does not stat, open, or read branch paths, so sleeping disks stay asleep. Set `[fuse] wake_on_open = true` to make `open()` the only operation that wakes a file's disk; data still comes from the branch path after the wake. A failed wake returns `EIO` after `wake_timeout_seconds`.
+
+Pool writes (`create`, `mkdir`, `write`, `setattr` size, `rename`, `link`, `unlink`, and `rmdir`) update the catalog in the same SQLite transaction as the file operation. A failed operation rolls the catalog back, and a readdir immediately after a write shows the change without a rescan.
+
+Use `hddctl catalog rescan` for changes made outside the pool, such as copies onto a mounted branch. It reports new, changed, and deleted files for each disk. Add `--full` to wake sleeping disks and rescan them; the default leaves sleeping disks and their catalog entries untouched.
 
 ## Library audit
 

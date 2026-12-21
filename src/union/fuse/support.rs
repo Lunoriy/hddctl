@@ -1,15 +1,38 @@
 use super::{ListEntry, PoolFs};
+use crate::catalog::{CatalogNode, NodeKind};
 use crate::devices::Linux;
 use crate::pool::Allocation;
 use crate::union::show_root;
+use anyhow::Error;
 use fuser::{FileAttr, FileType};
 use std::collections::BTreeMap;
 use std::ffi::{CString, OsString};
-use std::fs::{self, Metadata};
-use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::MetadataExt;
+use std::fmt::{self, Display, Formatter};
+use std::fs;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+#[derive(Debug)]
+pub(super) struct FuseCode(pub i32);
+
+impl Display for FuseCode {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
+        write!(formatter, "FUSE error {}", self.0)
+    }
+}
+
+impl std::error::Error for FuseCode {}
+
+pub(super) fn fuse_err(code: i32) -> Error {
+    Error::new(FuseCode(code))
+}
+
+pub(super) fn code_of(error: &Error) -> i32 {
+    error
+        .downcast_ref::<FuseCode>()
+        .map_or(libc::EIO, |error| error.0)
+}
 
 pub(super) fn io_error(error: &std::io::Error) -> i32 {
     error.raw_os_error().unwrap_or_else(|| match error.kind() {
@@ -23,26 +46,6 @@ pub(super) fn io_error(error: &std::io::Error) -> i32 {
     })
 }
 
-pub(super) fn metadata_kind(metadata: &Metadata) -> FileType {
-    let kind = metadata.file_type();
-    if kind.is_dir() {
-        FileType::Directory
-    } else if kind.is_file() {
-        FileType::RegularFile
-    } else if kind.is_symlink() {
-        FileType::Symlink
-    } else {
-        let mode = metadata.mode();
-        match mode & libc::S_IFMT {
-            libc::S_IFIFO => FileType::NamedPipe,
-            libc::S_IFCHR => FileType::CharDevice,
-            libc::S_IFBLK => FileType::BlockDevice,
-            libc::S_IFSOCK => FileType::Socket,
-            _ => FileType::RegularFile,
-        }
-    }
-}
-
 fn time_from_unix(seconds: i64, nanos: i64) -> SystemTime {
     let nanos = u32::try_from(nanos).unwrap_or(0).min(999_999_999);
     if seconds >= 0 {
@@ -54,6 +57,15 @@ fn time_from_unix(seconds: i64, nanos: i64) -> SystemTime {
             .checked_sub(Duration::from_secs(seconds.unsigned_abs()))
             .and_then(|time| time.checked_add(Duration::from_nanos(u64::from(nanos))))
             .unwrap_or(UNIX_EPOCH)
+    }
+}
+
+fn node_file_type(kind: NodeKind) -> FileType {
+    match kind {
+        NodeKind::Directory => FileType::Directory,
+        NodeKind::File => FileType::RegularFile,
+        NodeKind::Symlink => FileType::Symlink,
+        NodeKind::Other => FileType::RegularFile,
     }
 }
 
@@ -78,23 +90,23 @@ impl PoolFs {
         }
     }
 
-    pub(super) fn metadata_attr(metadata: &Metadata, ino: u64) -> FileAttr {
-        let kind = metadata_kind(metadata);
+    pub(super) fn node_attr(node: &CatalogNode, ino: u64) -> FileAttr {
+        let time = time_from_unix(node.mtime, node.mtime_nsec);
         FileAttr {
             ino,
-            size: metadata.len(),
-            blocks: metadata.blocks(),
-            atime: time_from_unix(metadata.atime(), metadata.atime_nsec()),
-            mtime: time_from_unix(metadata.mtime(), metadata.mtime_nsec()),
-            ctime: time_from_unix(metadata.ctime(), metadata.ctime_nsec()),
-            crtime: time_from_unix(metadata.ctime(), metadata.ctime_nsec()),
-            kind,
-            perm: (metadata.mode() & 0o7777) as u16,
-            nlink: metadata.nlink() as u32,
-            uid: metadata.uid(),
-            gid: metadata.gid(),
-            rdev: metadata.rdev() as u32,
-            blksize: metadata.blksize() as u32,
+            size: node.size,
+            blocks: node.size.div_ceil(512),
+            atime: time,
+            mtime: time,
+            ctime: time,
+            crtime: time,
+            kind: node_file_type(node.kind),
+            perm: (node.mode & 0o7777) as u16,
+            nlink: node.nlink,
+            uid: node.uid,
+            gid: node.gid,
+            rdev: 0,
+            blksize: 4096,
             flags: 0,
         }
     }
@@ -105,69 +117,6 @@ impl PoolFs {
             &self.layout.branches[branch].root,
             self.branches[branch].was_mounted,
         )
-    }
-
-    pub(super) fn cached_entry(&self, branch: usize, relative: &Path) -> Option<Metadata> {
-        let parent = relative.parent()?;
-        let name = relative.file_name()?;
-        self.branches[branch]
-            .cache
-            .get(parent)?
-            .get(name)
-            .cloned()
-    }
-
-    pub(super) fn refresh_dir(
-        &mut self,
-        branch: usize,
-        relative: &Path,
-    ) -> Result<Option<BTreeMap<OsString, Metadata>>, i32> {
-        if self.is_sleeping(branch) || !self.branch_available(branch) {
-            return Ok(self.branches[branch].cache.get(relative).cloned());
-        }
-        let directory = self.layout.branch_path(branch, relative);
-        let reader = match fs::read_dir(&directory) {
-            Ok(reader) => reader,
-            Err(error) => {
-                if let Some(cache) = self.branches[branch].cache.get(relative) {
-                    return Ok(Some(cache.clone()));
-                }
-                return Err(io_error(&error));
-            }
-        };
-        let mut entries = BTreeMap::new();
-        for entry in reader {
-            let Ok(entry) = entry else {
-                continue;
-            };
-            let name = entry.file_name();
-            let Ok(metadata) = fs::symlink_metadata(entry.path()) else {
-                continue;
-            };
-            entries.insert(name, metadata);
-        }
-        self.branches[branch]
-            .cache
-            .insert(relative.to_owned(), entries.clone());
-        Ok(Some(entries))
-    }
-
-    pub(super) fn cache_entry(&mut self, branch: usize, path: &Path, metadata: Option<Metadata>) {
-        let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
-            return;
-        };
-        let cache = &mut self.branches[branch].cache;
-        if let Some(metadata) = metadata {
-            cache
-                .entry(parent.to_owned())
-                .or_default()
-                .insert(name.to_owned(), metadata);
-        } else {
-            let removed = cache.get_mut(parent).and_then(|entries| entries.remove(name));
-            if removed.is_some_and(|entry| entry.is_dir()) || cache.contains_key(path) {
-                cache.retain(|directory, _| !directory.starts_with(path));
-            }
-        }
     }
 
     pub(super) fn free_bytes(&self, branch: usize) -> Option<u64> {
@@ -188,10 +137,13 @@ impl PoolFs {
     }
 
     pub(super) fn destination_branch(
-        &mut self,
+        &self,
         relative: &Path,
     ) -> Result<(usize, PathBuf), i32> {
         if let Some(mapping) = self.layout.branch_view(relative) {
+            if !self.branch_available(mapping.0) || self.is_waking(mapping.0) {
+                return Err(libc::EIO);
+            }
             return Ok(mapping);
         }
         if self.layout.hidden_root_name(relative) {
@@ -214,7 +166,7 @@ impl PoolFs {
         Ok((chosen, relative.to_owned()))
     }
 
-    pub(super) fn pinned_parent(&mut self, relative: &Path) -> Result<Option<usize>, i32> {
+    pub(super) fn pinned_parent(&self, relative: &Path) -> Result<Option<usize>, i32> {
         if self.layout.allocation != Allocation::Show || self.layout.branch_view(relative).is_some()
         {
             return Ok(None);
@@ -222,8 +174,8 @@ impl PoolFs {
         let Some(root) = relative.parent().and_then(show_root) else {
             return Ok(None);
         };
-        let (branch, _, metadata) = self.find_metadata(&root)?;
-        if !metadata.is_dir() {
+        let (branch, _, node) = self.find_node(&root)?;
+        if node.kind != NodeKind::Directory {
             return Err(libc::ENOTDIR);
         }
         Ok(Some(branch))
@@ -256,24 +208,10 @@ impl PoolFs {
         }
     }
 
-    pub(super) fn ensure_parent_dirs(&self, branch: usize, relative: &Path) -> Result<(), i32> {
-        if !self.branch_available(branch) {
-            return Err(libc::EIO);
-        }
-        let Some(parent) = relative.parent() else {
-            return Ok(());
-        };
-        if parent.as_os_str().is_empty() {
-            return Ok(());
-        }
-        let path = self.layout.branch_path(branch, parent);
-        fs::create_dir_all(path).map_err(|error| io_error(&error))
-    }
-
-    pub(super) fn find_metadata(
-        &mut self,
+    pub(super) fn find_node(
+        &self,
         relative: &Path,
-    ) -> Result<(usize, PathBuf, Metadata), i32> {
+    ) -> Result<(usize, PathBuf, CatalogNode), i32> {
         if relative.as_os_str().is_empty() {
             return Err(libc::EINVAL);
         }
@@ -283,68 +221,35 @@ impl PoolFs {
         if self.layout.hidden_root_name(relative) {
             return Err(libc::ENOENT);
         }
-        let mut unavailable = false;
         for branch in 0..self.layout.branches.len() {
-            if !self.branch_available(branch) {
-                unavailable = true;
-                continue;
-            }
-            if self.is_sleeping(branch) {
-                if let Some(metadata) = self.cached_entry(branch, relative) {
-                    return Ok((branch, relative.to_owned(), metadata));
-                }
-                continue;
-            }
-            let path = self.layout.branch_path(branch, relative);
-            match fs::symlink_metadata(path) {
-                Ok(metadata) => {
-                    self.cache_entry(branch, relative, Some(metadata.clone()));
-                    return Ok((branch, relative.to_owned(), metadata));
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    self.cache_entry(branch, relative, None);
-                }
-                Err(_) => unavailable = true,
+            let serial = &self.drives[branch].serial;
+            let node = self
+                .catalog
+                .node(serial, relative)
+                .map_err(|_| libc::EIO)?;
+            if let Some(node) = node {
+                return Ok((branch, relative.to_owned(), node));
             }
         }
-        Err(if unavailable {
-            libc::EIO
-        } else {
-            libc::ENOENT
-        })
+        Err(libc::ENOENT)
     }
 
     pub(super) fn find_in_branch(
-        &mut self,
+        &self,
         branch: usize,
         relative: &Path,
-    ) -> Result<(usize, PathBuf, Metadata), i32> {
-        if !self.branch_available(branch) {
-            return Err(libc::EIO);
-        }
-        if self.is_sleeping(branch) {
-            return self
-                .cached_entry(branch, relative)
-                .map(|metadata| (branch, relative.to_owned(), metadata))
-                .ok_or(libc::ENOENT);
-        }
+    ) -> Result<(usize, PathBuf, CatalogNode), i32> {
         if relative.as_os_str().is_empty() {
-            let path = &self.layout.branches[branch].root;
-            return fs::metadata(path)
-                .map(|metadata| (branch, PathBuf::new(), metadata))
-                .map_err(|error| io_error(&error));
+            return Err(libc::ENOENT);
         }
-        let path = self.layout.branch_path(branch, relative);
-        match fs::symlink_metadata(path) {
-            Ok(metadata) => {
-                self.cache_entry(branch, relative, Some(metadata.clone()));
-                Ok((branch, relative.to_owned(), metadata))
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                self.cache_entry(branch, relative, None);
-                Err(libc::ENOENT)
-            }
-            Err(_) => Err(libc::EIO),
+        let serial = &self.drives[branch].serial;
+        let node = self
+            .catalog
+            .node(serial, relative)
+            .map_err(|_| libc::EIO)?;
+        match node {
+            Some(node) => Ok((branch, relative.to_owned(), node)),
+            None => Err(libc::ENOENT),
         }
     }
 
@@ -356,21 +261,35 @@ impl PoolFs {
                 .is_some_and(|(_, rest)| rest.as_os_str().is_empty())
     }
 
-    pub(super) fn listing(&mut self, relative: &Path) -> Result<Vec<ListEntry>, i32> {
+    fn branch_children(
+        &self,
+        branch: usize,
+        relative: &Path,
+        merged: &mut BTreeMap<OsString, FileType>,
+    ) -> Result<(), i32> {
+        let serial = &self.drives[branch].serial;
+        for node in self
+            .catalog
+            .children(serial, relative)
+            .map_err(|_| libc::EIO)?
+        {
+            if relative.as_os_str().is_empty()
+                && self.layout.hide_branches
+                && self.layout.is_branch_name(&OsString::from_vec(node.name.clone()))
+            {
+                continue;
+            }
+            let name = OsString::from_vec(node.name);
+            merged.entry(name).or_insert_with(|| node_file_type(node.kind));
+        }
+        Ok(())
+    }
+
+    pub(super) fn listing(&self, relative: &Path) -> Result<Vec<ListEntry>, i32> {
         if relative.as_os_str().is_empty() {
             let mut merged: BTreeMap<OsString, FileType> = BTreeMap::new();
             for branch in 0..self.layout.branches.len() {
-                let Ok(Some(entries)) = self.refresh_dir(branch, Path::new("")) else {
-                    continue;
-                };
-                for (name, metadata) in entries {
-                    if self.layout.hide_branches && self.layout.is_branch_name(&name) {
-                        continue;
-                    }
-                    merged
-                        .entry(name)
-                        .or_insert_with(|| metadata_kind(&metadata));
-                }
+                self.branch_children(branch, relative, &mut merged)?;
             }
             if !self.layout.hide_branches {
                 for branch in &self.layout.branches {
@@ -380,56 +299,39 @@ impl PoolFs {
             return Ok(list_entries(merged));
         }
         if let Some((branch, rest)) = self.layout.branch_view(relative) {
-            if !self.branch_available(branch) {
-                return match self.branches[branch].cache.get(&rest) {
-                    Some(entries) => Ok(list_entries(
-                        entries
-                            .iter()
-                            .map(|(name, metadata)| (name.clone(), metadata_kind(metadata)))
-                            .collect(),
-                    )),
-                    None => Err(libc::EIO),
-                };
+            let mut merged = BTreeMap::new();
+            if rest.as_os_str().is_empty() {
+                self.branch_children(branch, Path::new(""), &mut merged)?;
+                return Ok(list_entries(merged));
             }
-            return match self.refresh_dir(branch, &rest)? {
-                Some(entries) => Ok(list_entries(
-                    entries
-                        .into_iter()
-                        .map(|(name, metadata)| (name, metadata_kind(&metadata)))
-                        .collect(),
-                )),
-                None => Ok(Vec::new()),
+            self.branch_children(branch, &rest, &mut merged)?;
+            if !merged.is_empty() {
+                return Ok(list_entries(merged));
+            }
+            return match self.find_in_branch(branch, &rest) {
+                Ok((_, _, node)) if node.kind == NodeKind::Directory => Ok(Vec::new()),
+                Ok(_) => Err(libc::ENOTDIR),
+                Err(code) => Err(code),
             };
         }
-        let mut merged: BTreeMap<OsString, FileType> = BTreeMap::new();
-        let mut saw_directory = false;
-        let mut failed = None;
-        for branch in 0..self.layout.branches.len() {
-            match self.refresh_dir(branch, relative) {
-                Ok(Some(entries)) => {
-                    saw_directory = true;
-                    for (name, metadata) in entries {
-                        merged
-                            .entry(name)
-                            .or_insert_with(|| metadata_kind(&metadata));
-                    }
-                }
-                Ok(None) => {}
-                Err(libc::ENOTDIR) => {}
-                Err(code) => failed = Some(code),
-            }
+        if self.layout.hidden_root_name(relative) {
+            return Err(libc::ENOENT);
         }
-        if saw_directory {
+        let mut merged: BTreeMap<OsString, FileType> = BTreeMap::new();
+        for branch in 0..self.layout.branches.len() {
+            self.branch_children(branch, relative, &mut merged)?;
+        }
+        if !merged.is_empty() {
             return Ok(list_entries(merged));
         }
-        match self.find_metadata(relative) {
-            Ok((_, _, metadata)) if metadata.is_dir() => Ok(Vec::new()),
+        match self.find_node(relative) {
+            Ok((_, _, node)) if node.kind == NodeKind::Directory => Ok(Vec::new()),
             Ok(_) => Err(libc::ENOTDIR),
-            Err(code) => Err(failed.unwrap_or(code)),
+            Err(code) => Err(code),
         }
     }
 
-    pub(super) fn attr_for(&mut self, relative: &Path, ino: u64) -> Option<FileAttr> {
+    pub(super) fn attr_for(&self, relative: &Path, ino: u64) -> Option<FileAttr> {
         if relative.as_os_str().is_empty() {
             return Some(self.root_attr());
         }
@@ -439,8 +341,8 @@ impl PoolFs {
         if self.layout.hidden_root_name(relative) {
             return None;
         }
-        let (_, _, metadata) = self.find_metadata(relative).ok()?;
-        Some(Self::metadata_attr(&metadata, ino))
+        let (_, _, node) = self.find_node(relative).ok()?;
+        Some(Self::node_attr(&node, ino))
     }
 }
 

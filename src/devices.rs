@@ -111,7 +111,8 @@ impl Linux {
             .into_iter()
             .filter(|disk| {
                 disk.kind == "disk"
-                    || (disk.kind == "loop" && (disk.uuid.is_some() || disk.label.is_some()))
+                    || (disk.kind == "loop"
+                        && (passive || disk.uuid.is_some() || disk.label.is_some()))
             })
             .collect())
     }

@@ -1,11 +1,10 @@
-use super::support::{branch_available, io_error, metadata_kind};
-use super::{Files, PoolFs};
-use fuser::FileType;
-use std::fs::{File, Metadata, OpenOptions};
+use super::support::{branch_available, io_error};
+use super::{Files, OpenFile, PoolFs};
+use crate::catalog::{CatalogNode, NodeKind};
+use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::unix::fs::OpenOptionsExt;
-use std::path::Path;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::thread;
 
@@ -23,7 +22,7 @@ impl PoolFs {
         &mut self,
         relative: &Path,
         flags: i32,
-    ) -> Result<(usize, PathBuf, Metadata), i32> {
+    ) -> Result<(usize, PathBuf, CatalogNode), i32> {
         if self.layout.read_only
             && (flags & libc::O_ACCMODE != libc::O_RDONLY || flags & libc::O_TRUNC != 0)
         {
@@ -32,11 +31,11 @@ impl PoolFs {
         if self.is_virtual_dir(relative) {
             return Err(libc::EISDIR);
         }
-        let found = self.find_metadata(relative)?;
-        if found.2.is_dir() {
+        let found = self.find_node(relative)?;
+        if found.2.kind == NodeKind::Directory {
             return Err(libc::EISDIR);
         }
-        if metadata_kind(&found.2) == FileType::Symlink {
+        if found.2.kind == NodeKind::Symlink {
             return Err(libc::ELOOP);
         }
         Ok(found)
@@ -113,11 +112,11 @@ impl PoolFs {
         (handle, Arc::clone(&self.files))
     }
 
-    pub(super) fn file(&self, handle: u64) -> Option<Arc<File>> {
+    pub(super) fn open_file(&self, handle: u64) -> Option<OpenFile> {
         self.files.lock().unwrap().get(&handle).cloned()
     }
 
-    pub(super) fn check_parent_directory(&mut self, relative: &Path) -> Result<(), i32> {
+    pub(super) fn check_parent_directory(&self, relative: &Path) -> Result<(), i32> {
         let Some(parent) = relative.parent() else {
             return Ok(());
         };
@@ -127,8 +126,8 @@ impl PoolFs {
         if self.layout.hidden_root_name(parent) {
             return Err(libc::ENOENT);
         }
-        match self.find_metadata(parent) {
-            Ok((_, _, metadata)) if metadata.is_dir() => Ok(()),
+        match self.find_node(parent) {
+            Ok((_, _, node)) if node.kind == NodeKind::Directory => Ok(()),
             Ok(_) => Err(libc::ENOTDIR),
             Err(code) => Err(code),
         }

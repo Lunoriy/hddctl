@@ -1,11 +1,10 @@
-use super::support::*;
 use super::{DirHandle, PoolFs, TTL};
+use crate::catalog::NodeKind;
 use crate::union::child;
 use fuser::{
     FileType, ReplyAttr, ReplyData, ReplyDirectory, ReplyEmpty, ReplyEntry, ReplyOpen, Request,
 };
 use std::ffi::OsStr;
-use std::fs;
 use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 
@@ -41,7 +40,7 @@ impl PoolFs {
         if let Some(attr) = self.attr_for(&relative, ino) {
             reply.entry(&TTL, &attr, 0);
         } else {
-            let code = match self.find_metadata(&relative) {
+            let code = match self.find_node(&relative) {
                 Err(code) => code,
                 Ok(_) => libc::ENOENT,
             };
@@ -56,7 +55,7 @@ impl PoolFs {
         if let Some(attr) = self.attr_for(&relative, ino) {
             reply.attr(&TTL, &attr);
         } else {
-            let code = match self.find_metadata(&relative) {
+            let code = match self.find_node(&relative) {
                 Err(code) => code,
                 Ok(_) => libc::ENOENT,
             };
@@ -71,23 +70,16 @@ impl PoolFs {
         if relative.as_os_str().is_empty() || self.is_virtual_dir(&relative) {
             return reply.error(libc::EINVAL);
         }
-        let (branch, mapped, metadata) = match self.find_metadata(&relative) {
+        let (_, _, node) = match self.find_node(&relative) {
             Ok(found) => found,
             Err(code) => return reply.error(code),
         };
-        if !metadata.file_type().is_symlink() {
+        if node.kind != NodeKind::Symlink {
             return reply.error(libc::EINVAL);
         }
-        if !self.branch_available(branch) {
-            return reply.error(libc::EIO);
-        }
-        let path = self.layout.branch_path(branch, &mapped);
-        match fs::read_link(path) {
-            Ok(target) => reply.data(target.as_os_str().as_bytes()),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                reply.error(libc::EIO)
-            }
-            Err(error) => reply.error(io_error(&error)),
+        match node.target {
+            Some(target) => reply.data(target.as_os_str().as_bytes()),
+            None => reply.error(libc::EIO),
         }
     }
 
@@ -161,7 +153,7 @@ impl PoolFs {
         if relative.as_os_str().is_empty() || self.is_virtual_dir(&relative) {
             return reply.ok();
         }
-        match self.find_metadata(&relative) {
+        match self.find_node(&relative) {
             Ok(_) => reply.ok(),
             Err(code) => reply.error(code),
         }

@@ -10,6 +10,14 @@ struct FakeSysfs {
 
 impl FakeSysfs {
     fn new(spin_up: wake::SpinUp) -> Result<Self> {
+        Self::build(spin_up, false)
+    }
+
+    fn with_show_tree(spin_up: wake::SpinUp) -> Result<Self> {
+        Self::build(spin_up, true)
+    }
+
+    fn build(spin_up: wake::SpinUp, show_tree: bool) -> Result<Self> {
         let root = tempfile::tempdir()?;
         let mut config = String::from(
             "merged = '/pool'\n[fuse]\nenabled = true\nwake_on_open = true\nwake_timeout_seconds = 2\n",
@@ -18,7 +26,19 @@ impl FakeSysfs {
         for (index, name) in ["sda", "sdb", "sdc"].into_iter().enumerate() {
             let mount = root.path().join(name);
             fs::create_dir(&mount)?;
-            fs::write(mount.join(format!("{name}.mkv")), name)?;
+            if show_tree {
+                let show = if index < 2 { "Show" } else { "Other" };
+                fs::create_dir_all(mount.join("anime").join(show))?;
+                fs::write(
+                    mount
+                        .join("anime")
+                        .join(show)
+                        .join(format!("{name}.mkv")),
+                    name,
+                )?;
+            } else {
+                fs::write(mount.join(format!("{name}.mkv")), name)?;
+            }
             let number = format!("8:{}", index * 16);
             let state = root
                 .path()
@@ -68,7 +88,7 @@ printf 'drive state is: active/idle\n'
         )?;
         fs::set_permissions(&hdparm, fs::Permissions::from_mode(0o755))?;
         let linux = Linux::at(root.path().to_owned(), mounts, hdparm).with_lsblk(lsblk);
-        let fs = PoolFs::new(Layout::from_pool(&pool)?, &pool, linux, spin_up);
+        let fs = PoolFs::new(Layout::from_pool(&pool)?, &pool, linux, spin_up)?;
         Ok(Self { fs, root })
     }
 
@@ -102,7 +122,6 @@ fn sleeping_open_wakes_only_its_disk_and_waits_without_blocking_other_opens() ->
         calls.send(disk.path.clone())?;
         Ok(())
     }))?;
-    // A successful prior lookup keeps this file visible after standby without a prior readdir.
     fixture
         .fs
         .open_metadata(Path::new("sda.mkv"), libc::O_RDONLY)
@@ -134,7 +153,7 @@ fn sleeping_open_wakes_only_its_disk_and_waits_without_blocking_other_opens() ->
     file.read_to_string(&mut text)?;
     assert_eq!(text, "sda");
     second_open.recv_timeout(Duration::from_secs(1))?.unwrap();
-    assert!(fixture.fs.is_sleeping(1));
+    assert!(fixture.fs.is_passively_sleeping(1));
     assert!(matches!(wakes.try_recv(), Err(mpsc::TryRecvError::Empty)));
     Ok(())
 }
@@ -195,6 +214,47 @@ fn awake_open_and_sleeping_directory_listing_are_passive() -> Result<()> {
         .open("sdc.mkv")?
         .recv_timeout(Duration::from_secs(1))?
         .unwrap();
+    assert!(matches!(wakes.try_recv(), Err(mpsc::TryRecvError::Empty)));
+    Ok(())
+}
+
+#[test]
+fn catalog_answers_listing_and_getattr_when_branch_paths_are_gone_and_disks_sleep() -> Result<()> {
+    let (calls, wakes) = mpsc::channel();
+    let fixture = FakeSysfs::with_show_tree(Arc::new(move |disk| {
+        calls.send(disk.path.clone())?;
+        Ok(())
+    }))?;
+    for minor in [0, 16, 32] {
+        fixture.state(minor, "suspended")?;
+    }
+    for name in ["sda", "sdb", "sdc"] {
+        fs::remove_dir_all(fixture.root.path().join(name))?;
+    }
+    let names = |relative: &str| -> Vec<String> {
+        fixture
+            .fs
+            .listing(Path::new(relative))
+            .unwrap()
+            .into_iter()
+            .map(|entry| entry.name.to_string_lossy().into_owned())
+            .collect()
+    };
+    assert_eq!(names(""), ["anime"]);
+    assert_eq!(names("anime"), ["Other", "Show"]);
+    assert_eq!(names("anime/Show"), ["sda.mkv", "sdb.mkv"]);
+    assert_eq!(names("anime/Other"), ["sdc.mkv"]);
+    let show = fixture
+        .fs
+        .attr_for(Path::new("anime/Show"), 41)
+        .expect("show folder attr");
+    assert_eq!(show.kind, FileType::Directory);
+    let file = fixture
+        .fs
+        .attr_for(Path::new("anime/Other/sdc.mkv"), 42)
+        .expect("file attr");
+    assert_eq!(file.kind, FileType::RegularFile);
+    assert_eq!(file.size, 3);
     assert!(matches!(wakes.try_recv(), Err(mpsc::TryRecvError::Empty)));
     Ok(())
 }

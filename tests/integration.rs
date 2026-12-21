@@ -7,6 +7,7 @@ include!("support/part6.rs");
 include!("support/part7.rs");
 include!("support/part8.rs");
 include!("support/part9.rs");
+include!("support/part10_catalog.rs");
 
 #[test]
 fn selftest_checks_fuse_transfer_and_views_and_cleans_up() -> Result<()> {
