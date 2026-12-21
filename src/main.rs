@@ -7,8 +7,8 @@ use hddctl::pool::{self, LinuxHost, Pool, mounted_drive};
 use hddctl::selftest;
 use hddctl::tui;
 use hddctl::{
-    catalog, doctor, fans, health, intake, integrity, report, scrub, systemd, union, verify, views,
-    wrapped,
+    audit, catalog, doctor, fans, health, intake, integrity, report, scrub, systemd, union, verify,
+    views, wrapped,
 };
 use std::ffi::OsString;
 use std::io::{self, Write};
@@ -77,6 +77,8 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Audit the anime library using the local catalog.
+    Audit(audit::Options),
     /// Set the expected episode count for a show and season.
     SetCount {
         show: String,
@@ -312,6 +314,7 @@ fn main() -> Result<ExitCode> {
                 report::write_gaps(&groups, io::stdout().lock())?;
             }
         }
+        Command::Audit(options) => audit::run(&config, options, io::stdout().lock())?,
         Command::SetCount {
             show,
             count,

@@ -210,6 +210,10 @@ impl Linux {
                 return state;
             }
         }
+        self.passive_spin(disk)
+    }
+
+    pub(crate) fn passive_spin(&self, disk: &Block) -> Spin {
         let runtime = self
             .sys
             .join("dev/block")

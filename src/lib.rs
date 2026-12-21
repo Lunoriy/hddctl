@@ -1,4 +1,5 @@
 mod activity;
+pub mod audit;
 pub mod catalog;
 pub mod devices;
 pub mod doctor;
