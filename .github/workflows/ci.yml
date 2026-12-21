@@ -34,6 +34,7 @@ jobs:
         run: |
           bytes=$(docker image inspect --format '{{.Size}}' hddctl:ci)
           echo "hddctl:ci image size: ${bytes} bytes"
+          echo "::notice title=Docker image size::${bytes} bytes"
           echo "### Docker image size: ${bytes} bytes" >> "$GITHUB_STEP_SUMMARY"
       - name: Run version
         run: docker run --rm hddctl:ci --version
