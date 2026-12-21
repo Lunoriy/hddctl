@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.6.0 - 2026-12-21
+
+### Sonarr and qBittorrent compatibility
+
+- Support same-branch hardlink and rename.
+- Return `EXDEV` for hardlink and rename across branches.
+- Support `fallocate` in the FUSE pool.
+- Add `docs/compatibility.md`.
+
+### Crash safety and fault injection
+
+- Keep catalog and pool state consistent after `kill -9`.
+- Add deterministic fault injection with `HDDCTL_FAULT` and dm targets.
+- Add `docs/fault-injection.md`.
+
+### Catalog schema
+
+- Advance the catalog schema to version 9 with inode and link counts.
+
+### npm launcher and release verification
+
+- Add an npm launcher for Node 18+ that selects the platform binary, downloads it over HTTPS from the matching release, and verifies its SHA-256 against `SHA256SUMS`.
+- Publish `SHA256SUMS` covering all six release assets and sign it with cosign keyless signing through GitHub OIDC. Publish the bundle as `SHA256SUMS.sigstore.json`.
+
 ## 0.5.0 - 2026-12-21
 
 ### Catalog reads, encryption, and backup

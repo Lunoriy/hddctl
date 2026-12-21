@@ -108,13 +108,23 @@ jobs:
       - name: Build and install package on Arch
         run: |
           docker run --rm -v "$PWD:/repo:ro" archlinux:latest bash -euxo pipefail -c '
-            pacman -Syu --noconfirm base-devel rust curl
+            pacman -Syu --noconfirm base-devel rust curl git
             useradd -m builder
             cp -a /repo /home/builder/hddctl
             chown -R builder:builder /home/builder/hddctl
+            version=$(sed -n "s/^pkgver=//p" /home/builder/hddctl/contrib/aur/PKGBUILD)
+            mkdir -p /tmp/srcdest
+            if curl -fsI "https://github.com/Lunoriy/hddctl/releases/download/v$version/hddctl-$version.tar.gz" > /dev/null; then
+              echo "release tarball exists; makepkg will verify its checksum"
+            else
+              echo "release tarball not published; building from local source archive"
+              git -c safe.directory=/home/builder/hddctl -C /home/builder/hddctl archive --format=tar --prefix="hddctl-$version/" HEAD | gzip -n -9 > "/tmp/srcdest/hddctl-$version.tar.gz"
+              sed -i "s/^sha256sums=.*/sha256sums=(SKIP)/" /home/builder/hddctl/contrib/aur/PKGBUILD
+            fi
+            chown -R builder:builder /tmp/srcdest
             cd /home/builder/hddctl/contrib/aur
             set +e
-            su builder -c "makepkg -f --nodeps" > /tmp/makepkg.log 2>&1
+            su builder -c "SRCDEST=/tmp/srcdest makepkg -f --nodeps" > /tmp/makepkg.log 2>&1
             status=$?
             cat /tmp/makepkg.log
             if [ "$status" -ne 0 ]; then
