@@ -37,10 +37,10 @@ fn loop_ext4_disk_is_found_by_uuid_and_label_and_mounts() -> Result<()> {
         return Ok(());
     }
     let temp = tempfile::tempdir()?;
-    let (device, uuid) = create_ext4_loop(temp.path(), "HDDCTL_TEST_LABEL")?;
+    let (device, uuid) = create_ext4_loop(temp.path(), "HDDCTL_LOOP")?;
     let merged = temp.path().join("pool");
     let mount = temp.path().join("mnt");
-    for (key, value) in [("uuid", uuid.as_str()), ("label", "HDDCTL_TEST_LABEL")] {
+    for (key, value) in [("uuid", uuid.as_str()), ("label", "HDDCTL_LOOP")] {
         let config = temp.path().join(format!("{key}.toml"));
         let (uuid_value, label_value) = if key == "uuid" {
             (Some(value), None)
