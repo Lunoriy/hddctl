@@ -171,3 +171,11 @@ fn cryptsetup_arguments_keep_passphrases_on_stdin() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn both_luks2_headers_identify_a_locked_disk() {
+    let signatures = vec!["crypto_LUKS".into(), "crypto_LUKS".into()];
+    assert!(luks_signatures(&signatures));
+    assert!(!luks_signatures(&[]));
+    assert!(!luks_signatures(&["crypto_LUKS".into(), "ext4".into()]));
+}

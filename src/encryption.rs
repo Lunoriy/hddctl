@@ -64,6 +64,11 @@ enum Operation {
     Lock,
 }
 
+pub(crate) fn luks_signatures(signatures: &[String]) -> bool {
+    // wipefs reports the primary and secondary LUKS2 headers separately.
+    !signatures.is_empty() && signatures.iter().all(|kind| kind == "crypto_LUKS")
+}
+
 pub(crate) fn mapper_name(serial: &str) -> Result<String> {
     ensure!(
         !serial.is_empty()
@@ -340,7 +345,7 @@ fn setup(
         let current = mapping(drive, disk)?;
         safety::guard(drive, disk, current.as_ref(), &mounts)?;
         let signatures = host.signatures(disk)?;
-        if signatures.as_slice() == ["crypto_LUKS"] {
+        if luks_signatures(&signatures) {
             let keys = keys
                 .as_ref()
                 .context("existing LUKS header requires a usable key file")?;

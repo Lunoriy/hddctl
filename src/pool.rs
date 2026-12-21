@@ -457,7 +457,7 @@ pub fn plan(pool: &Pool, host: &impl Host, cold: &HashSet<String>) -> Result<Pla
                 blockers.push(format!("{}: {message}", drive.name));
                 format!("blocked ({message})")
             }
-            State::Locked => "locked (LUKS2)".into(),
+            State::Locked => "locked (LUKS)".into(),
             State::Mounted => "mounted".into(),
             State::NeedsMount(_) => "unmounted (ext4)".into(),
             State::NeedsFormat(_) => "unmounted (signature-free)".into(),
@@ -693,7 +693,7 @@ fn inspect_drive(drive: &Drive, disk: &Block, mounts: &[Mount], host: &impl Host
             if disk.ro {
                 return Ok(State::Blocked("disk is read-only".into()));
             }
-            if host.signatures(disk)?.as_slice() == ["crypto_LUKS"] {
+            if encryption::luks_signatures(&host.signatures(disk)?) {
                 return Ok(State::Locked);
             }
             return Ok(State::Blocked(
@@ -726,7 +726,7 @@ fn inspect_drive(drive: &Drive, disk: &Block, mounts: &[Mount], host: &impl Host
             "signature-free disk requires prepare = true".into(),
         )),
         [] => Ok(State::Blocked("partition has no ext4 signature".into())),
-        [kind] if kind == "crypto_LUKS" => Ok(State::Blocked(
+        _ if encryption::luks_signatures(&signatures) => Ok(State::Blocked(
             "LUKS disk requires encryption.enabled; run encryption on".into(),
         )),
         _ => Ok(State::Blocked(format!(

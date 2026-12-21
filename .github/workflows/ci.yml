@@ -58,12 +58,19 @@ jobs:
           sudo env HDDCTL_REQUIRE_INTEGRATION=1 timeout --kill-after=10s 75s "$binary" --nocapture --exact "$selftest" 2>&1 | tee integration.log
           selftest_status=${PIPESTATUS[0]}
           luks=encryption::luks2_pool_uses_real_cryptsetup_on_a_loop_device
-          sudo env HDDCTL_REQUIRE_INTEGRATION=1 timeout --kill-after=10s 75s "$binary" --nocapture --exact "$luks" 2>&1 | tee -a integration.log
+          sudo env HDDCTL_REQUIRE_INTEGRATION=1 timeout --kill-after=10s 75s "$binary" --nocapture --exact "$luks" 2>&1 | tee luks.log
           luks_status=${PIPESTATUS[0]}
           sudo env HDDCTL_REQUIRE_INTEGRATION=1 timeout --kill-after=10s 75s "$binary" --nocapture --test-threads=1 --skip "$selftest" --skip "$luks" 2>&1 | tee -a integration.log
           suite_status=${PIPESTATUS[0]}
           status=$((selftest_status != 0 ? selftest_status : luks_status != 0 ? luks_status : suite_status))
-          if [ "$status" -ne 0 ]; then
+          if [ "$luks_status" -ne 0 ]; then
+            detail=$(tail -n 25 luks.log)
+            detail=${detail//%/%25}
+            detail=${detail//$'\r'/%0D}
+            detail=${detail//$'\n'/%0A}
+            echo "::error title=LUKS2 integration::$detail"
+          fi
+          if [ "$selftest_status" -ne 0 ] || [ "$suite_status" -ne 0 ]; then
             while IFS= read -r line || [ -n "$line" ]; do echo "::error title=integration::$line"; done < <(tail -n 40 integration.log)
           fi
           exit "$status"

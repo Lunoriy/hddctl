@@ -111,6 +111,9 @@ print(json.dumps(document))
     ensure!(fs::read_to_string(&config_path)? == config);
     ensure!(!mapped.exists(), "setup opened a mapper");
     ensure!(key_file.metadata()?.permissions().mode() & 0o777 == 0o600);
+    let initial_key = fs::read(&key_file)?;
+    success(run(&["encryption", "setup", "--yes"])?)?;
+    ensure!(fs::read(&key_file)? == initial_key);
     command_ok(
         Command::new("cryptsetup")
             .args(["luksDump", "--dump-json-metadata"])
