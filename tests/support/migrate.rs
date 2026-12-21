@@ -379,10 +379,6 @@ fn migrate_skips_a_sleeping_loop_disk_without_probing() -> Result<()> {
     ];
     let before = snapshot(&watched)?;
     let mut watcher = Watcher::new()?;
-    watcher.add(
-        &fixture.branches[1],
-        libc::IN_OPEN | libc::IN_ACCESS | libc::IN_MODIFY | libc::IN_CREATE | libc::IN_DELETE,
-    )?;
     for entry in walkdir::WalkDir::new(&fixture.branches[1]).follow_links(false) {
         let entry = entry?;
         if entry.file_type().is_file() {
@@ -392,6 +388,10 @@ fn migrate_skips_a_sleeping_loop_disk_without_probing() -> Result<()> {
             )?;
         }
     }
+    watcher.add(
+        &fixture.branches[1],
+        libc::IN_OPEN | libc::IN_ACCESS | libc::IN_MODIFY | libc::IN_CREATE | libc::IN_DELETE,
+    )?;
     let output = run_migrate(&fixture.root, &["migrate", "--dry-run", "--json"])?;
     let plan: Value = serde_json::from_slice(&success(output)?)?;
     assert!(!fixture.root.join("probed").exists(), "sleeping disk was probed");
