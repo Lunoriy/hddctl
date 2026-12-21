@@ -133,14 +133,17 @@ struct FuseCleanup<'a> {
     tool: &'a Path,
     views: &'a Path,
     child: Option<Child>,
+    mounted: bool,
 }
 
 impl Drop for FuseCleanup<'_> {
     fn drop(&mut self) {
-        let _ = Command::new(self.tool)
-            .arg("-u")
-            .arg(self.views)
-            .status();
+        if self.mounted {
+            let _ = Command::new(self.tool)
+                .arg("-u")
+                .arg(self.views)
+                .status();
+        }
         if let Some(child) = &mut self.child {
             let _ = child.kill();
             let _ = child.wait();
