@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.5.0 - 2026-12-21
+
+### Catalog reads, encryption, and backup
+
+- Read the FUSE pool from the local catalog first, without waking idle disks.
+- Store MKV and MP4 container headers in the catalog, so `hddctl audit` needs no awake disk.
+- Add LUKS2 encryption for pool data disks.
+- Back up the catalog and `pool.toml` on each data disk, and add `hddctl recover --from <path>` to rebuild the local state.
+
 ## 0.4.0 - 2026-12-21
 
 ### Migration planner
