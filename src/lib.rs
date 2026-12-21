@@ -1,6 +1,7 @@
 mod activity;
 pub mod audit;
 pub mod backup;
+mod branch_health;
 pub mod catalog;
 pub mod devices;
 pub mod doctor;
@@ -10,6 +11,7 @@ pub mod health;
 pub mod intake;
 pub mod integrity;
 pub mod migrate;
+mod fault;
 mod io_stats;
 mod media;
 pub mod names;

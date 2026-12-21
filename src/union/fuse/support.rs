@@ -115,11 +115,71 @@ impl PoolFs {
         if self.encrypted_pool.is_some() {
             return encrypted_branch_available(&self.linux, &self.drives[branch]);
         }
-        branch_available(
-            &self.linux,
-            &self.layout.branches[branch].root,
-            self.branches[branch].was_mounted,
-        )
+        let root = &self.layout.branches[branch].root;
+        if !branch_available(&self.linux, root, self.branches[branch].was_mounted) {
+            self.mark_branch_failure(branch, libc::ENODEV, "branch is not mounted");
+            return false;
+        }
+        let failed = self.branches[branch]
+            .failure
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_some();
+        if failed {
+            if crate::fault::active() {
+                return false;
+            }
+            if crate::branch_health::probe(root).is_ok() {
+                self.clear_branch_failure(branch);
+                return true;
+            }
+            return false;
+        }
+        true
+    }
+
+    pub(super) fn mark_branch_failure(&self, branch: usize, code: i32, message: &str) {
+        if !crate::branch_health::is_io_failure(code) {
+            return;
+        }
+        let failure = crate::branch_health::BranchFailure {
+            errno: code,
+            message: message.to_owned(),
+        };
+        let mut slot = self.branches[branch]
+            .failure
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if slot.as_ref() == Some(&failure) {
+            return;
+        }
+        *slot = Some(failure.clone());
+        crate::branch_health::mark(&self.pool.catalog, &self.drives[branch].serial, &failure);
+        eprintln!(
+            "hddctl pool: branch {} failed ({}: {})",
+            self.layout.branches[branch].name,
+            crate::branch_health::errno_name(code),
+            message
+        );
+    }
+
+    pub(super) fn clear_branch_failure(&self, branch: usize) {
+        let mut slot = self.branches[branch]
+            .failure
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if slot.take().is_some() {
+            crate::branch_health::clear(&self.pool.catalog, &self.drives[branch].serial);
+            eprintln!(
+                "hddctl pool: branch {} recovered",
+                self.layout.branches[branch].name
+            );
+        }
+    }
+
+    pub(super) fn note_branch_error(&self, branch: usize, code: i32, context: &str) -> i32 {
+        self.mark_branch_failure(branch, code, context);
+        code
     }
 
     pub(super) fn free_bytes(&self, branch: usize) -> Option<u64> {

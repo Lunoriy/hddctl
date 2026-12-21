@@ -8,6 +8,7 @@ description = "Manage a sleeping JBOD anime library on Linux"
 
 [features]
 fuse = ["dep:fuser"]
+test-faults = []
 
 [dependencies]
 anyhow = "1"
