@@ -3,7 +3,7 @@ use crate::catalog::Catalog;
 use crate::devices::Linux;
 use crate::pool::{self, Drive, LinuxHost, Pool};
 use anyhow::{Context, Result, ensure};
-use fuser::{FileAttr, FileType, MountOption, Session};
+use fuser::{BackingId, FileAttr, FileType, MountOption, Session};
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fs::{self, File};
@@ -15,6 +15,7 @@ mod io;
 mod io_ops;
 mod lookup;
 mod ops;
+mod passthrough;
 mod support;
 mod wake;
 
@@ -36,6 +37,9 @@ pub(super) struct OpenFile {
     pub(super) relative: PathBuf,
     pub(super) branch: usize,
     pub(super) written: bool,
+    // Kept alive until release so the kernel can reach the registered backing file.
+    #[allow(dead_code)]
+    pub(super) backing: Option<Arc<BackingId>>,
 }
 
 type Files = Arc<Mutex<HashMap<u64, OpenFile>>>;
@@ -67,6 +71,7 @@ pub(super) struct PoolFs {
     encrypted_pool: Option<Arc<Pool>>,
     wake_timeout: Option<Duration>,
     spin_up: wake::SpinUp,
+    pub(super) passthrough_enabled: bool,
     pub(super) catalog: Catalog,
 }
 
@@ -132,6 +137,7 @@ impl PoolFs {
                 .wake_on_open
                 .then(|| Duration::from_secs(u64::from(pool.fuse.wake_timeout_seconds))),
             spin_up,
+            passthrough_enabled: false,
             catalog,
         };
         // Index awake branches at mount so an existing library appears without a manual scan.

@@ -8,6 +8,15 @@ use std::path::Path;
 use std::time::SystemTime;
 
 impl Filesystem for PoolFs {
+    fn init(
+        &mut self,
+        _: &Request<'_>,
+        config: &mut fuser::KernelConfig,
+    ) -> Result<(), libc::c_int> {
+        self.init_passthrough(config);
+        Ok(())
+    }
+
     fn lookup(&mut self, req: &Request<'_>, parent: u64, name: &OsStr, reply: ReplyEntry) {
         self.lookup_inner(req, parent, name, reply);
     }

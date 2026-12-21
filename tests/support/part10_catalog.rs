@@ -476,6 +476,174 @@ fn fuse_pool_writes_update_catalog_without_rescan() -> Result<()> {
 }
 
 #[test]
+fn fuse_pool_passthrough_round_trip_refreshes_header_and_snapshot() -> Result<()> {
+    if !cfg!(feature = "fuse") {
+        skip("hddctl was built without the fuse feature");
+        return Ok(());
+    }
+    let release = fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_else(|_| "unknown".into());
+    let release = release.trim();
+    let mut numbers = release
+        .split(|c: char| !c.is_ascii_digit())
+        .filter(|part| !part.is_empty());
+    let version = numbers
+        .next()
+        .and_then(|major| major.parse::<u32>().ok())
+        .zip(numbers.next().and_then(|minor| minor.parse::<u32>().ok()));
+    if version.is_none_or(|version| version < (6, 9)) {
+        eprintln!("SKIP: FUSE passthrough needs kernel 6.9 or newer (found {release})");
+        return Ok(());
+    }
+    let fuse_tool = fusermount();
+    if !loop_ready(&[
+        "losetup",
+        "truncate",
+        "mkfs.ext4",
+        "blkid",
+        "lsblk",
+        "mount",
+        "umount",
+    ]) || !Path::new("/dev/fuse").exists()
+        || fuse_tool.is_none()
+    {
+        skip("requires root, loop tools, /dev/fuse, and fusermount3 or fusermount");
+        return Ok(());
+    }
+    let fuse_tool = fuse_tool.unwrap();
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().canonicalize()?;
+    let (dev, uuid) = create_ext4_loop_sized(&root.join("disk1"), "FUSE_PASS_ONE", "64M")?;
+    let d1 = root.join("d1");
+    let _mount = MountGuard::mount(d1.clone(), &dev.path)?;
+    fs::create_dir_all(d1.join("anime/Show"))?;
+    fs::write(d1.join("anime/Show/Show - 01.mkv"), b"old")?;
+    let config = root.join("pool.toml");
+    fs::write(
+        &config,
+        fuse_pool_toml(&root, &[("d1", "FUSE-PASS-1", &d1, &uuid)], false, true),
+    )?;
+    let merged = root.join("pool");
+    let log = root.join("mount.log");
+    fs::write(&log, "")?;
+    let child = hddctl_command(&root)
+        .args(["--config", config.to_str().unwrap(), "mount"])
+        .stdout(Stdio::piped())
+        .stderr(
+            fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&log)?,
+        )
+        .spawn()?;
+    let mut cleanup = FuseCleanup {
+        tool: &fuse_tool,
+        views: &merged,
+        child: Some(child),
+        mounted: true,
+    };
+    if !wait_pool_mounted(&mut cleanup, &merged)? {
+        cleanup.mounted = false;
+        skip("hddctl was built without the fuse feature");
+        return Ok(());
+    }
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mount_log = loop {
+        let current = fs::read_to_string(&log).unwrap_or_default();
+        if current.contains("FUSE passthrough enabled")
+            || current.contains("FUSE passthrough unavailable")
+            || Instant::now() >= deadline
+        {
+            break current;
+        }
+        sleep(Duration::from_millis(50));
+    };
+    if !mount_log.contains("FUSE passthrough enabled") {
+        ensure!(
+            mount_log.contains("FUSE passthrough unavailable"),
+            "mount did not report the passthrough state: {mount_log}"
+        );
+        let reason = mount_log
+            .lines()
+            .find(|line| line.contains("FUSE passthrough unavailable"))
+            .unwrap_or("unavailable");
+        eprintln!("SKIP: FUSE passthrough not enabled on this kernel: {reason}");
+        stop_pool_mount(&mut cleanup, &merged)?;
+        return Ok(());
+    }
+
+    let payload = matroska_fixture(
+        1_440_000,
+        "V_MPEG4/ISO/AVC",
+        1920,
+        1080,
+        &["jpn", "eng"],
+        &["eng"],
+    );
+    let relative = "anime/Show/Show - 01.mkv";
+    fs::write(merged.join(relative), &payload)?;
+    ensure!(
+        fs::read(d1.join(relative))? == payload,
+        "passthrough write did not reach the branch file"
+    );
+    ensure!(
+        fs::read(merged.join(relative))? == payload,
+        "passthrough read returned the wrong bytes"
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if fs::symlink_metadata(merged.join(relative))?.len() == payload.len() as u64 {
+            break;
+        }
+        if Instant::now() >= deadline {
+            bail!("passthrough write close did not refresh catalog size");
+        }
+        sleep(Duration::from_millis(50));
+    }
+    let pool = Pool::load(&config)?;
+    let conn = rusqlite::Connection::open(&pool.catalog)?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        use rusqlite::OptionalExtension;
+        let value: Option<String> = conn
+            .query_row(
+                "SELECT header_json FROM files WHERE path = ?1",
+                [relative.as_bytes()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(value) = value
+            && let Ok(record) = serde_json::from_str::<Value>(&value)
+            && record["status"] == "ok"
+            && record["header"]["container"] == "matroska"
+        {
+            break;
+        }
+        if Instant::now() >= deadline {
+            bail!("passthrough write close did not refresh the container header");
+        }
+        sleep(Duration::from_millis(50));
+    }
+    let snapshot_path = d1.join(".hddctl/catalog.snapshot");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Ok(snapshot) = Catalog::open_read_only(&snapshot_path)?.snapshot()
+            && snapshot
+                .files
+                .iter()
+                .any(|file| file.path == Path::new(relative) && file.size == payload.len() as u64)
+        {
+            break;
+        }
+        if Instant::now() >= deadline {
+            bail!("passthrough write close did not refresh the catalog snapshot");
+        }
+        sleep(Duration::from_millis(50));
+    }
+    stop_pool_mount(&mut cleanup, &merged)?;
+    Ok(())
+}
+
+#[test]
 fn mount_install_systemd_adds_nightly_rescan_timer_when_configured() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let root = temp.path();

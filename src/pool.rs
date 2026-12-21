@@ -32,6 +32,14 @@ pub enum Allocation {
     Show,
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum PassthroughMode {
+    #[default]
+    Auto,
+    Off,
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct FuseSettings {
@@ -43,6 +51,8 @@ pub struct FuseSettings {
     pub read_only: bool,
     #[serde(default = "default_true")]
     pub hide_branches: bool,
+    #[serde(default)]
+    pub passthrough: PassthroughMode,
     #[serde(default)]
     pub wake_on_open: bool,
     #[serde(default = "default_wake_timeout_seconds")]
@@ -58,6 +68,7 @@ impl Default for FuseSettings {
             allocation: Allocation::MostFree,
             read_only: false,
             hide_branches: true,
+            passthrough: PassthroughMode::Auto,
             wake_on_open: false,
             wake_timeout_seconds: default_wake_timeout_seconds(),
             rescan_hour: None,
