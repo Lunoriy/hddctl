@@ -12,15 +12,17 @@ The udev rule `contrib/udev/90-hddctl-intake.rules` starts `hddctl-intake@%k.ser
 
 ## Scrub
 
-`scrub` checks cataloged files against stored BLAKE3 hashes. It sets low CPU and idle I/O priority. It pauses while `watch` reports reads on the disk. It keeps a cursor per disk and spreads work over `[scrub] cycle_days`. `rate_mbps` limits read speed. `scrub --once` runs one pass and exits. A changed file produces a report, and `verify` sends an ntfy alert when it finds changed bytes.
+`scrub` checks cataloged files against stored BLAKE3 hashes. It sets low CPU and idle I/O priority. It watches pool read counters and recent playback, and it pauses while reads are active. After reads stop, it waits `[scrub] idle_grace_seconds` before it resumes. It skips disks that are not awake. It keeps a cursor per disk and spreads work over `[scrub] cycle_days`. `rate_mbps` limits read speed. `scrub --once` runs one pass and exits; `scrub --status` prints the current state. A changed file produces a report, and `verify` sends an ntfy alert when it finds changed bytes.
 
 ## SMART
 
-`watch` samples SMART data in the background. `health` does one check and prints a line for each disk with `ok`, `watch`, or `act` and the reasons. It skips disks that are asleep. It tracks reallocated sectors, interface CRC errors, start-stop and load-cycle growth, and median temperature drift. When a disk enters `act`, `hddctl` sends one ntfy message to `ntfy_topic`.
+`watch` samples SMART data in the background. `health` does one check and prints a line for each disk with `ok`, `watch`, or `act` and the reasons. It never opens SMART or hardware temperature sensors on a sleeping disk. For a sleeping disk, it shows the last cached SMART sample, temperature, and power-on hours. It tracks reallocated sectors, interface CRC errors, start-stop and load-cycle growth, and median temperature drift. When a disk enters `act`, `hddctl` sends one ntfy message to `ntfy_topic`.
+
+The dashboard also uses cached temperature readings for sleeping drives. It names the heat source in its title: `bpftrace` when running as root with bpftrace, or `/proc/diskstats` when it falls back. The bpftrace script is `contrib/bpftrace/disk-io.bt`.
 
 ## Fans
 
-`temp --hottest` prints the hottest awake drivetemp sensor in millidegrees Celsius. It reads a sensor only after `hdparm` reports the disk active. It exits non-zero when no awake sensor has a reading.
+`temp` prints live or cached temperature for each drive and marks sleeping drives. It reads a hardware sensor only after `hdparm` reports the disk active. `temp --hottest` prints the hottest awake drivetemp sensor in millidegrees Celsius and writes sleeping-drive lines to stderr. It prints a message to stderr when no awake sensor has a reading.
 
 `fans` writes a fan2go sensor and curve stub to `contrib/fan2go/fan2go.yaml` by default. The stub runs `hddctl temp --hottest` as a command sensor. `fans` refuses to overwrite an existing file. Set the hardware binding from `contrib/fan2go/fan2go.yaml.example` yourself.
 

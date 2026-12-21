@@ -6,7 +6,7 @@ This page keeps notes from the README that read like product copy. The README st
 
 ## Dashboard
 
-The dashboard shows each disk's spin state, temperature, free space, and read and write heat over the last three minutes. `watch` records opens, SMART samples, and I/O. `scrub` rechecks file hashes beside `watch` so bitrot does not wait for a full verify. `lose` prints what a failed disk would take with it. `wrapped` summarizes a year of disk activity.
+The dashboard shows each disk's spin state, temperature, free space, and read and write heat over the last three minutes. It names its heat source: `bpftrace` with root and `contrib/bpftrace/disk-io.bt`, or `/proc/diskstats` as the fallback. `watch` records opens, SMART samples, and I/O. `scrub` rechecks file hashes beside `watch` so bitrot does not wait for a full verify. `lose` prints what a failed disk would take with it. `wrapped` summarizes a year of disk activity.
 
 ## Placement and wake goals
 

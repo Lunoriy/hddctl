@@ -12,15 +12,18 @@ Copy `pool.example.toml` to `pool.toml` and list each disk by serial. Relative p
 | `catalog` | Catalog database file. Default `catalog.sqlite3`. |
 | `views` | Symlink view tree path. Default `views`. |
 | `cold_shelf_days` | Days before idle cataloged disks leave the pool on apply. Default `30`. Set `0` to disable the idle rule. |
-| `binge_cache` | When `true`, `watch` prefetches coming episodes. Default `false`. |
+| `binge_cache` | When `true`, `watch` prefetches coming episodes and `watch --play` uses the cache. Default `false`. |
+| `binge_cache_path` | Cache directory for prefetched episodes. Relative paths resolve beside the config file. Default `binge-cache`. Put it on a fast disk outside the pool. |
+| `binge_cache_max_bytes` | Cache size cap in bytes. Default `17179869184` (16 GiB). Must be positive when `binge_cache` is enabled. |
 | `playback_state` | Playback state file. Default `playback-state.json`. |
-| `habit_spin_up` | When `true`, `watch` wakes disks before your usual viewing time. Default `false`. |
+| `habit_spin_up` | When `true`, `watch` wakes disks before your usual viewing time, learned separately for weekdays and weekends. Default `false`. |
+| `habit_lead_minutes` | Wake lead time in minutes. Range `1` to `60`. Default `3`. |
 | `ntfy_topic` | ntfy URL for health alerts and intake requests. Optional. |
 | `intake_mount_root` | Parent directory for drives added by intake. Default `/mnt/hddctl`. |
 
 ## Scrub settings
 
-`[scrub]` sets `rate_mbps` (default `25`) and `cycle_days` (default `28`).
+`[scrub]` sets `rate_mbps` (default `25`), `cycle_days` (default `28`), and `idle_grace_seconds` (default `15`). All three values must be positive. Pool reads must be quiet for `idle_grace_seconds` before scrub resumes.
 
 ## FUSE settings
 
