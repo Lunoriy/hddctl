@@ -85,7 +85,21 @@ impl Linux {
                 "PATH,TYPE,SERIAL,UUID,LABEL,MAJ:MIN,RO",
             ],
         )?;
-        parse_disks(&bytes)
+        let mut disks = parse_blocks(&bytes)?;
+        for disk in &mut disks {
+            if disk.kind == "loop" && disk.uuid.is_none() && disk.label.is_none() {
+                let (uuid, label) = probe_filesystem(&disk.path);
+                disk.uuid = uuid;
+                disk.label = label;
+            }
+        }
+        Ok(disks
+            .into_iter()
+            .filter(|disk| {
+                disk.kind == "disk"
+                    || (disk.kind == "loop" && (disk.uuid.is_some() || disk.label.is_some()))
+            })
+            .collect())
     }
 
     pub fn mounts(&self) -> Result<Vec<Mount>> {
@@ -205,27 +219,51 @@ pub(crate) fn open_beneath(root: &File, relative: &Path) -> io::Result<File> {
     Ok(unsafe { File::from_raw_fd(fd as i32) })
 }
 
-fn parse_disks(bytes: &[u8]) -> Result<Vec<Block>> {
+fn probe_filesystem(path: &Path) -> (Option<String>, Option<String>) {
+    let Ok(output) = checked(
+        "blkid",
+        [
+            OsStr::new("-p"),
+            OsStr::new("-o"),
+            OsStr::new("export"),
+            path.as_os_str(),
+        ],
+    ) else {
+        return (None, None);
+    };
+    let mut uuid = None;
+    let mut label = None;
+    for line in String::from_utf8_lossy(&output).lines() {
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let value = value.trim();
+        if value.is_empty() {
+            continue;
+        }
+        match key {
+            "UUID" => uuid = Some(value.to_owned()),
+            "LABEL" => label = Some(value.to_owned()),
+            _ => {}
+        }
+    }
+    (uuid, label)
+}
+
+fn parse_blocks(bytes: &[u8]) -> Result<Vec<Block>> {
     #[derive(Deserialize)]
     struct Lsblk {
         blockdevices: Vec<Block>,
     }
 
-    let mut disks: Vec<_> = serde_json::from_slice::<Lsblk>(bytes)?
-        .blockdevices
-        .into_iter()
-        .filter_map(|mut disk| {
-            for value in [&mut disk.serial, &mut disk.uuid, &mut disk.label] {
-                *value = value
-                    .take()
-                    .map(|text| text.trim().to_owned())
-                    .filter(|text| !text.is_empty());
-            }
-            let filesystem_loop = disk.kind == "loop" && (disk.uuid.is_some() || disk.label.is_some());
-            (disk.kind == "disk" || filesystem_loop).then_some(disk)
-        })
-        .collect();
+    let mut disks = serde_json::from_slice::<Lsblk>(bytes)?.blockdevices;
     for disk in &mut disks {
+        for value in [&mut disk.serial, &mut disk.uuid, &mut disk.label] {
+            *value = value
+                .take()
+                .map(|text| text.trim().to_owned())
+                .filter(|text| !text.is_empty());
+        }
         for child in &mut disk.children {
             for value in [&mut child.serial, &mut child.uuid, &mut child.label] {
                 *value = value
@@ -236,6 +274,17 @@ fn parse_disks(bytes: &[u8]) -> Result<Vec<Block>> {
         }
     }
     Ok(disks)
+}
+
+#[cfg(test)]
+fn parse_disks(bytes: &[u8]) -> Result<Vec<Block>> {
+    Ok(parse_blocks(bytes)?
+        .into_iter()
+        .filter(|disk| {
+            disk.kind == "disk"
+                || (disk.kind == "loop" && (disk.uuid.is_some() || disk.label.is_some()))
+        })
+        .collect())
 }
 
 fn parse_spin(bytes: &[u8]) -> Spin {
