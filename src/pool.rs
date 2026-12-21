@@ -17,6 +17,38 @@ pub use shelf::{shelve, wake_drive, wake_show};
 
 pub const CREATE_POLICY: &str = "epmfs";
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum Allocation {
+    #[default]
+    #[serde(alias = "mfs")]
+    MostFree,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct FuseSettings {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub allocation: Allocation,
+    #[serde(default)]
+    pub read_only: bool,
+    #[serde(default = "default_true")]
+    pub hide_branches: bool,
+}
+
+impl Default for FuseSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            allocation: Allocation::MostFree,
+            read_only: false,
+            hide_branches: true,
+        }
+    }
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Pool {
@@ -41,6 +73,8 @@ pub struct Pool {
     pub views: PathBuf,
     #[serde(default)]
     pub view_studios: BTreeMap<String, String>,
+    #[serde(default)]
+    pub fuse: FuseSettings,
     #[serde(default)]
     pub drives: Vec<Drive>,
 }
@@ -83,6 +117,10 @@ fn default_playback_state() -> PathBuf {
 
 pub(crate) fn default_timeout() -> u8 {
     120
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl Pool {
@@ -268,13 +306,16 @@ pub fn plan(pool: &Pool, host: &impl Host, cold: &HashSet<String>) -> Result<Pla
     let disks = host.disks()?;
     let mounts = host.mounts()?;
     let mut blockers = Vec::new();
-    let current_mount = merge_mount(&pool.merged, &mounts);
-    let actual_merge = match current_mount {
-        Ok(Some(_)) => Some(host.merge(&pool.merged)?),
-        Ok(None) => None,
-        Err(error) => {
-            blockers.push(error.to_string());
-            None
+    let actual_merge = if pool.fuse.enabled {
+        None
+    } else {
+        match merge_mount(&pool.merged, &mounts) {
+            Ok(Some(_)) => Some(host.merge(&pool.merged)?),
+            Ok(None) => None,
+            Err(error) => {
+                blockers.push(error.to_string());
+                None
+            }
         }
     };
 
@@ -342,7 +383,14 @@ pub fn plan(pool: &Pool, host: &impl Host, cold: &HashSet<String>) -> Result<Pla
         });
     }
 
-    let desired_merge = Merge::desired(branches);
+    let desired_merge = if pool.fuse.enabled {
+        Merge {
+            branches: String::new(),
+            create_policy: CREATE_POLICY.into(),
+        }
+    } else {
+        Merge::desired(branches)
+    };
     if let Some(action) = merge_change(pool, &actual_merge, &desired_merge) {
         actions.push(action);
     }
@@ -420,8 +468,12 @@ pub fn merge_mount<'a>(path: &Path, mounts: &'a [Mount]) -> Result<Option<&'a Mo
     let current = mount_at(path, mounts)?;
     if let Some(mount) = current {
         ensure!(
-            mount.is_mergerfs() && mount.root == Path::new("/") && mount.writable,
-            "{} is occupied by a mount other than a writable mergerfs root",
+            mount.root == Path::new("/")
+                && ((mount.is_mergerfs() && mount.writable)
+                    || mount.filesystem == "fuse.hddctl-pool"
+                    || (mount.filesystem == "fuse"
+                        && mount.source == Path::new("hddctl-pool"))),
+            "{} is occupied by a mount other than a mergerfs or hddctl pool root",
             path.display()
         );
         ensure!(
