@@ -740,10 +740,12 @@ fn fuse_dm_error_marks_branch_offline_and_other_branch_works() -> Result<()> {
             .contains_key(Path::new("anime/Show/ghost.mkv")),
         "offline branch create left a catalog row"
     );
+    assert_catalog_matches_branch(&fault_catalog(&root), &d1, "FAULT-1")?;
+    let branch_size = fs::metadata(d1.join(FAULT_RELATIVE))?.len();
     ensure!(
         catalog_file_size(&root, "FAULT-1", Path::new(FAULT_RELATIVE))?
-            == Some(FAULT_SEED.len() as u64),
-        "dm-error failed write left a phantom catalog size"
+            == Some(branch_size),
+        "dm-error failed write left a catalog size that does not match the branch"
     );
     let (_, text) = fault_doctor(&root, &config)?;
     ensure!(
