@@ -7,8 +7,8 @@ use hddctl::pool::{self, LinuxHost, Pool, mounted_drive};
 use hddctl::selftest;
 use hddctl::tui;
 use hddctl::{
-    audit, backup, catalog, doctor, encryption, fans, health, intake, integrity, migrate, report,
-    scrub, systemd, union, verify, views, wrapped,
+    anilist, audit, backup, catalog, doctor, encryption, fans, health, intake, integrity, migrate,
+    report, scrub, systemd, union, verify, views, wrapped,
 };
 use std::ffi::OsString;
 use std::io::{self, Write};
@@ -96,6 +96,11 @@ enum Command {
         count: u32,
         #[arg(long, default_value_t = 1)]
         season: u32,
+    },
+    /// Fetch expected episode counts from AniList.
+    Anilist {
+        #[command(subcommand)]
+        command: AnilistCommand,
     },
     /// Check CRC32 tags in release filenames.
     Crc {
@@ -195,6 +200,16 @@ enum CrcCommand {
         /// Write the report as JSON to stdout.
         #[arg(long)]
         json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum AnilistCommand {
+    /// Look up cataloged shows on AniList and fill expected counts. Dry-run by default.
+    Sync {
+        /// Write the fetched counts to the catalog.
+        #[arg(long)]
+        apply: bool,
     },
 }
 
@@ -365,6 +380,11 @@ fn main() -> Result<ExitCode> {
             let catalog = Catalog::open_write(&config.catalog)?;
             catalog.set_count(&show, season, count)?;
             println!("{} S{season:02}: expecting {count} episodes.", show.trim());
+        }
+        Command::Anilist {
+            command: AnilistCommand::Sync { apply },
+        } => {
+            anilist::run(&config.catalog, apply, io::stdout().lock())?;
         }
         Command::Crc {
             command: CrcCommand::Check { json, .. },

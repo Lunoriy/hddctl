@@ -152,6 +152,7 @@ struct ShowInventory {
     report: Show,
     episodes: BTreeMap<(u32, Episode), Vec<Candidate>>,
     present: BTreeMap<u32, BTreeSet<u32>>,
+    expected: BTreeMap<u32, u32>,
     bytes: BTreeMap<String, u64>,
 }
 
@@ -228,6 +229,13 @@ fn collect(
             show.report.show = label;
         }
         show.add(file, name, disk, disks.get_mut(*disk).unwrap(), options);
+    }
+    for count in inventory.counts {
+        let show = shows.entry(count.show_key).or_default();
+        if show.report.show.is_empty() {
+            show.report.show = count.show;
+        }
+        show.expected.insert(count.season, count.episodes);
     }
     let shows = shows
         .into_values()
@@ -380,12 +388,25 @@ impl ShowInventory {
             split: self.bytes.len() > 1,
             disks: self.bytes,
         });
-        for (season, seen) in self.present {
-            if let Some((first, last)) = seen.first().zip(seen.last()) {
-                let ranges = report::missing(&seen, *first, *last);
-                if !ranges.is_empty() {
-                    self.report.missing.push(Gap { season, ranges });
-                }
+        let seasons: BTreeSet<u32> = self
+            .present
+            .keys()
+            .chain(self.expected.keys())
+            .copied()
+            .collect();
+        for season in seasons {
+            let expected = self.expected.get(&season).copied();
+            let seen = self.present.get(&season).cloned().unwrap_or_default();
+            let (first, last) = match (seen.first().copied(), seen.last().copied()) {
+                (Some(first), Some(last)) => (first, last.max(expected.unwrap_or(0))),
+                _ => match expected {
+                    Some(expected) => (1, expected),
+                    None => continue,
+                },
+            };
+            let ranges = report::missing(&seen, first, last);
+            if !ranges.is_empty() {
+                self.report.missing.push(Gap { season, ranges });
             }
         }
         self.report.episodes = self
