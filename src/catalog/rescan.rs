@@ -54,6 +54,7 @@ pub fn run(pool: &Pool, full: bool, mut output: impl Write) -> Result<()> {
             "{}: new {}, changed {}, deleted {}",
             drive.name, report.new, report.changed, report.deleted
         )?;
+        crate::backup::refresh_quiet(pool, drive);
     }
     Ok(())
 }

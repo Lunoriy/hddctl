@@ -117,6 +117,18 @@ fn refresh_header(
 }
 
 impl PoolFs {
+    fn refresh_snapshot(&self, serial: &str) {
+        let Some(drive) = self.pool.drives.iter().find(|drive| drive.serial == serial) else {
+            return;
+        };
+        if let Err(error) = crate::backup::refresh_with(&self.pool, drive, &self.linux) {
+            eprintln!(
+                "hddctl pool: could not write snapshot for {}: {error:#}",
+                drive.name
+            );
+        }
+    }
+
     pub(super) fn open_inner(&mut self, _: &Request<'_>, ino: u64, flags: i32, reply: ReplyOpen) {
         let Some(relative) = self.inodes.path(ino).map(PathBuf::from) else {
             return reply.error(libc::ENOENT);
@@ -229,6 +241,7 @@ impl PoolFs {
                 if let Some(open) = self.files.lock().unwrap().get_mut(&fh) {
                     open.written = true;
                 }
+                self.refresh_snapshot(&serial);
                 reply.written(written as u32);
             }
             Err(error) => reply.error(code_of(&error)),
@@ -248,6 +261,7 @@ impl PoolFs {
             if open.written && !self.layout.read_only {
                 let branch_path = self.layout.branch_path(open.branch, &open.relative);
                 refresh_header(&mut self.catalog, &open.serial, &open.relative, &branch_path);
+                self.refresh_snapshot(&open.serial);
             }
         }
         reply.ok();
@@ -292,6 +306,7 @@ impl PoolFs {
         {
             let branch_path = self.layout.branch_path(open.branch, &open.relative);
             refresh_header(&mut self.catalog, &open.serial, &open.relative, &branch_path);
+            self.refresh_snapshot(&open.serial);
         }
         reply.ok();
     }
@@ -406,6 +421,9 @@ impl PoolFs {
                 return reply.error(self.placement_error(branch, &relative, code));
             }
         };
+        if !self.layout.read_only {
+            self.refresh_snapshot(&serial);
+        }
         let (handle, files) = self.reserve_file_handle();
         files.lock().unwrap().insert(
             handle,
@@ -519,6 +537,9 @@ impl PoolFs {
                     }
                     let branch_path = self.layout.branch_path(branch, &mapped);
                     refresh_header(&mut self.catalog, &serial, &mapped, &branch_path);
+                }
+                if !self.layout.read_only {
+                    self.refresh_snapshot(&serial);
                 }
                 reply.attr(&TTL, &Self::node_attr(&node, ino));
             }

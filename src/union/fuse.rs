@@ -63,6 +63,7 @@ pub(super) struct PoolFs {
     pub(super) uid: u32,
     pub(super) gid: u32,
     linux: Linux,
+    pool: Arc<Pool>,
     encrypted_pool: Option<Arc<Pool>>,
     wake_timeout: Option<Duration>,
     spin_up: wake::SpinUp,
@@ -112,6 +113,7 @@ impl PoolFs {
         // SAFETY: getegid takes no arguments and has no memory preconditions.
         let gid = unsafe { libc::getegid() };
         let catalog = Catalog::open_write(&pool.catalog)?;
+        let pool_arc = Arc::new(pool.clone());
         let mut filesystem = Self {
             layout,
             drives: pool.drives.clone(),
@@ -123,7 +125,8 @@ impl PoolFs {
             uid,
             gid,
             linux,
-            encrypted_pool: pool.encryption.enabled.then(|| Arc::new(pool.clone())),
+            pool: pool_arc.clone(),
+            encrypted_pool: pool.encryption.enabled.then_some(pool_arc),
             wake_timeout: pool
                 .fuse
                 .wake_on_open
@@ -147,6 +150,10 @@ impl PoolFs {
             let name = filesystem.layout.branches[branch].name.clone();
             if let Err(error) = filesystem.catalog.scan_diff(&drive, &root, || Ok(())) {
                 eprintln!("hddctl pool: could not index {name}: {error:#}");
+            } else if let Err(error) =
+                crate::backup::refresh_with(pool, &drive, &filesystem.linux)
+            {
+                eprintln!("hddctl pool: could not write snapshot for {name}: {error:#}");
             }
         }
         Ok(filesystem)
@@ -219,6 +226,10 @@ pub(super) fn mount(pool: &Pool) -> Result<()> {
         )
     })?;
     drop(lock);
-    session.run().context("serve the FUSE pool")?;
-    Ok(())
+    let result = session.run().context("serve the FUSE pool");
+    drop(session);
+    if result.is_ok() {
+        crate::backup::refresh_all_awake(pool);
+    }
+    result
 }

@@ -234,10 +234,14 @@ impl Linux {
     }
 
     pub(crate) fn passive_spin(&self, disk: &Block) -> Spin {
+        self.passive_spin_number(&disk.number)
+    }
+
+    pub(crate) fn passive_spin_number(&self, number: &str) -> Spin {
         let runtime = self
             .sys
             .join("dev/block")
-            .join(&disk.number)
+            .join(number)
             .join("device/power/runtime_status");
         match fs::read_to_string(runtime).as_deref().map(str::trim) {
             Ok("suspended") => Spin::Standby,

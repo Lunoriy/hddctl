@@ -37,6 +37,12 @@ The defaults are `enabled = false`, `allocation = "most-free"`, `read_only = fal
 - `wake_on_open` defaults to `false`. When enabled, `open()` of a file wakes only that file's disk. Metadata and directory listings remain passive. `wake_timeout_seconds` must be positive and defaults to `30`. An open returns `EIO` if the disk fails to become ready in time.
 - `rescan_hour` is optional, range `0` to `23`, and off when unset. Setting it makes `hddctl mount --install-systemd` install and enable `hddctl-rescan.timer`, which runs `hddctl catalog rescan` once a night at that hour. The top-level key `catalog_rescan_hour` is also accepted.
 
+## Catalog snapshots
+
+`hddctl` writes a backup on each awake data disk under `<mount>/.hddctl/`: `catalog.snapshot` (a versioned SQLite copy of the catalog) and `pool.toml` (a copy of the config file). It writes a temporary file and renames it into place, so an interrupted write does not replace the previous backup.
+
+Snapshots refresh after catalog changes (`scan`, `catalog rescan`, FUSE writes), before sleep or shelve, and on clean mount or shutdown when the disk is awake. Standby disks are skipped and never woken for a backup. Locked or unmapped encrypted disks are skipped without unlocking. Restore with `hddctl recover --from PATH`; see [Commands](commands.md#catalog-backup-and-recovery).
+
 ## Encryption settings
 
 `[encryption]` supports `enabled` (default `false`) and `key_file` (default `/home/lunoriy/.config/hddctl/unlock.json`). Keep the key on the system SSD. Relative paths resolve beside `pool.toml`.

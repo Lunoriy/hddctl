@@ -246,6 +246,22 @@ pub(crate) fn checks_with(
             .map(format_bytes)
             .unwrap_or_else(|| "unknown".into());
         let spin = linux.spin(disk);
+        let snapshot = crate::backup::snapshot_state(drive, mounted, spin, &config.catalog);
+        let (message, level) = match snapshot {
+            crate::backup::SnapshotState::Current => ("current".to_string(), Level::Ok),
+            crate::backup::SnapshotState::Missing => ("missing".to_string(), Level::Warn),
+            crate::backup::SnapshotState::Old => ("old".to_string(), Level::Warn),
+            crate::backup::SnapshotState::Unreadable(error) => {
+                (format!("unreadable ({})", one_line(&error)), Level::Warn)
+            }
+            crate::backup::SnapshotState::Skipped(reason) => {
+                (format!("unknown ({reason})"), Level::Ok)
+            }
+        };
+        checks.push(Check::new(
+            format!("snapshot {}: {message}", drive.name),
+            level,
+        ));
         let smart = smart_verdict(disk, spin, system.smartctl());
         let smart_level = if smart == SmartVerdict::Failed {
             Level::Fail

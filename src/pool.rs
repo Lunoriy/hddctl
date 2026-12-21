@@ -73,6 +73,8 @@ fn default_wake_timeout_seconds() -> u32 {
 #[serde(deny_unknown_fields)]
 pub struct Pool {
     pub merged: PathBuf,
+    #[serde(skip)]
+    pub(crate) config_path: PathBuf,
     #[serde(default = "default_catalog")]
     pub catalog: PathBuf,
     #[serde(default = "default_cold_shelf_days")]
@@ -175,6 +177,7 @@ impl Pool {
 
     pub(crate) fn from_text(path: &Path, file: &str) -> Result<Self> {
         let mut pool: Self = toml::from_str(file)?;
+        pool.config_path = path.to_path_buf();
         let directory = path.parent().unwrap_or_else(|| Path::new(""));
         pool.catalog = directory.join(pool.catalog);
         pool.views = directory.join(pool.views);
@@ -850,6 +853,9 @@ impl Plan {
                         "state changed for {}, run plan again",
                         drive.name
                     );
+                    if matches!(action, Action::Idle(..)) {
+                        crate::backup::refresh_quiet(pool, drive);
+                    }
                 }
                 Action::Unmount(_) => bail!("unexpected unmount in apply plan"),
                 Action::CreateMerge(..) | Action::UpdateMerge(..) | Action::RemoveMerge(..) => {

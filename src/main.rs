@@ -7,8 +7,8 @@ use hddctl::pool::{self, LinuxHost, Pool, mounted_drive};
 use hddctl::selftest;
 use hddctl::tui;
 use hddctl::{
-    audit, catalog, doctor, encryption, fans, health, intake, integrity, migrate, report, scrub,
-    systemd, union, verify, views, wrapped,
+    audit, backup, catalog, doctor, encryption, fans, health, intake, integrity, migrate, report,
+    scrub, systemd, union, verify, views, wrapped,
 };
 use std::ffi::OsString;
 use std::io::{self, Write};
@@ -86,6 +86,8 @@ enum Command {
     },
     /// Audit the anime library using the local catalog.
     Audit(audit::Options),
+    /// Restore pool.toml and the catalog from a disk snapshot. Dry-run by default.
+    Recover(backup::RecoverOptions),
     /// Plan the move from mergerfs to the built-in pool. Dry-run by default.
     Migrate(migrate::Options),
     /// Set the expected episode count for a show and season.
@@ -240,6 +242,10 @@ fn main() -> Result<ExitCode> {
         encryption::run(&cli.config, options, io::stdout().lock())?;
         return Ok(ExitCode::SUCCESS);
     }
+    if let Command::Recover(options) = &cli.command {
+        backup::recover(&cli.config, options, &mut io::stdout().lock())?;
+        return Ok(ExitCode::SUCCESS);
+    }
     if let Command::Migrate(options) = &cli.command {
         let config = Pool::load(&cli.config)?;
         return migrate::run(&config, &cli.config, options, &mut io::stdout().lock());
@@ -300,13 +306,17 @@ fn main() -> Result<ExitCode> {
                 ensure!(mount_id()? == expected_mount, "mount changed during scan");
                 Ok(())
             })?;
+            drop(catalog);
+            backup::refresh_quiet(&config, drive);
             println!("Cataloged {count} files on {}.", drive.name);
-            if !verify::run(
+            let verified = verify::run(
                 &config,
                 verify::Selection::Disk(drive.name.clone()),
                 true,
                 io::stdout().lock(),
-            )? {
+            );
+            backup::refresh_quiet(&config, drive);
+            if !verified? {
                 return Ok(ExitCode::FAILURE);
             }
         }
@@ -441,6 +451,7 @@ fn main() -> Result<ExitCode> {
         Command::Fans { .. } => unreachable!("handled without loading the pool"),
         Command::Views { mount } => views::refresh(&config, mount)?,
         Command::Encryption(_) => unreachable!("handled before loading the pool"),
+        Command::Recover(_) => unreachable!("recover is handled before loading the config"),
         Command::Doctor => unreachable!("doctor is handled before loading the config"),
         Command::Migrate(_) => unreachable!("migrate is handled before loading the config"),
         Command::Selftest(_) => unreachable!("selftest loads the config for the selected checks"),
