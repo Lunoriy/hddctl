@@ -59,7 +59,7 @@ jobs:
             if [ "$status" -ne 0 ]; then
               echo "makepkg failed with exit code $status"
               tail -n 30 /tmp/makepkg.log
-              while IFS= read -r line; do echo "::error title=makepkg::$line"; done < <(tail -n 10 /tmp/makepkg.log)
+              while IFS= read -r line; do echo "::error title=makepkg::$line"; done < <(tail -n 50 /tmp/makepkg.log)
               exit "$status"
             fi
             set -e
