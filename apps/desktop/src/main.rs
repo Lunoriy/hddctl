@@ -1,6 +1,9 @@
 mod model;
+mod navigation;
 mod pages;
+mod setup;
 mod skin;
+mod summary;
 
 use anyhow::Result;
 use chrono::Local;
@@ -8,10 +11,12 @@ use clap::Parser;
 use eframe::egui::*;
 use hddctl::pool::Pool;
 use model::{Action, Config, Data, Live, Monitor, Query, Section};
+use navigation::{Page, SHORTCUTS};
 use skin::*;
 use std::path::PathBuf;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
+use summary::Message;
 
 #[derive(Parser)]
 #[command(version, about)]
@@ -21,14 +26,7 @@ struct Args {
 }
 
 fn main() -> eframe::Result {
-    let path = Args::parse().config.unwrap_or_else(|| {
-        let local = PathBuf::from("pool.toml");
-        if local.exists() {
-            local
-        } else {
-            "/etc/hddctl/pool.toml".into()
-        }
-    });
+    let path = Args::parse().config.unwrap_or_else(setup::default_path);
     let options = eframe::NativeOptions {
         viewport: ViewportBuilder::default()
             .with_app_id("io.github.Lunoriy.hddctl")
@@ -38,8 +36,8 @@ fn main() -> eframe::Result {
                 ))
                 .expect("bundled hddctl icon"),
             )
-            .with_inner_size([1120., 760.])
-            .with_min_inner_size([780., 560.]),
+            .with_inner_size([1180., 800.])
+            .with_min_inner_size([820., 580.]),
         ..Default::default()
     };
     eframe::run_native(
@@ -49,27 +47,10 @@ fn main() -> eframe::Result {
     )
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-enum Page {
-    Pool,
-    Library,
-    Audit,
-    Wake,
-    Maintenance,
-    Migration,
-    Encryption,
-    Settings,
+enum Decision {
+    Action(Action),
+    Inspect(Query, &'static str, &'static str),
 }
-const PAGES: [(Page, &str, Key); 8] = [
-    (Page::Pool, "Pool", Key::Num1),
-    (Page::Library, "Library", Key::Num2),
-    (Page::Audit, "Audit", Key::Num3),
-    (Page::Wake, "Wake & plan", Key::Num4),
-    (Page::Maintenance, "Maintenance", Key::Num5),
-    (Page::Migration, "Migration", Key::Num6),
-    (Page::Encryption, "Encryption", Key::Num7),
-    (Page::Settings, "Settings", Key::Num8),
-];
 
 fn background<T: Send + 'static>(
     ctx: &Context,
@@ -107,15 +88,16 @@ struct Desktop {
     updated: Option<Instant>,
     data: Option<Data>,
     error: Option<String>,
-    action: Option<JoinHandle<Result<String>>>,
+    action: Option<JoinHandle<Result<Message>>>,
+    decision: Option<Decision>,
+    wizard: Option<setup::Wizard>,
     saving: bool,
     previewing: bool,
     prefill_count: bool,
-    message: Option<String>,
+    message: Option<Message>,
     confirm_quit: bool,
     filter: String,
     focus: bool,
-    section: Section,
     title: String,
     season: u32,
     episodes: u32,
@@ -144,6 +126,8 @@ impl Desktop {
             data: None,
             error: None,
             action: None,
+            decision: None,
+            wizard: None,
             saving: false,
             previewing: false,
             prefill_count: false,
@@ -151,7 +135,6 @@ impl Desktop {
             confirm_quit: false,
             filter: String::new(),
             focus: false,
-            section: Section::Missing,
             title: String::new(),
             season: 1,
             episodes: 12,
@@ -164,6 +147,7 @@ impl Desktop {
     }
 
     fn open(&mut self, ctx: &Context, path: PathBuf) {
+        self.wizard = None;
         self.path = path.to_string_lossy().into_owned();
         self.monitor = None;
         self.pool = None;
@@ -176,7 +160,8 @@ impl Desktop {
         self.wake.clear();
         self.worker = None;
         self.anilist_preview = false;
-        let loaded = Config::read(path).and_then(|config| {
+        let missing = !path.try_exists().unwrap_or(true);
+        let loaded = Config::read(path.clone()).and_then(|config| {
             self.draft.clone_from(&config.text);
             let pool = config.pool();
             self.config = Some(config);
@@ -184,6 +169,14 @@ impl Desktop {
         });
         match loaded {
             Ok(pool) => {
+                if pool.drives.is_empty() {
+                    self.wizard = Some(setup::Wizard::new(
+                        ctx,
+                        path,
+                        Some(self.draft.clone()),
+                        Some(&pool),
+                    ));
+                }
                 let repaint = ctx.clone();
                 self.monitor = Some(Monitor::start(pool.clone(), move || {
                     repaint.request_repaint()
@@ -192,10 +185,18 @@ impl Desktop {
                 self.go(Page::Pool);
             }
             Err(e) => {
-                if self.config.is_none() {
+                if missing
+                    || self
+                        .config
+                        .as_ref()
+                        .is_some_and(|c| c.text.trim().is_empty())
+                {
+                    let original = self.config.as_ref().map(|c| c.text.clone());
+                    self.wizard = Some(setup::Wizard::new(ctx, path, original, None));
+                } else {
                     self.config_error = Some(format!("{e:#}"));
                 }
-                self.go(Page::Settings);
+                self.go(Page::Files);
             }
         }
     }
@@ -212,13 +213,15 @@ impl Desktop {
         self.entered = Instant::now();
         self.filter.clear();
         self.focus = false;
-        self.request(match page {
+        let query = match page {
             Page::Library => Some(Query::Shows),
-            Page::Audit => Some(Query::Audit(self.section)),
+            Page::Missing => Some(Query::Audit(Section::Missing)),
+            Page::Counts => Some(Query::Audit(Section::Counts)),
             Page::Maintenance => Some(Query::Maintenance),
             Page::Migration => Some(Query::Journal),
             _ => None,
-        });
+        };
+        self.request(query);
     }
 
     fn request(&mut self, query: Option<Query>) {
@@ -231,6 +234,10 @@ impl Desktop {
 
     fn refresh(&mut self) {
         self.updated = None;
+        self.refresh_drives();
+    }
+
+    fn refresh_drives(&self) {
         if let Some(monitor) = &self.monitor {
             let _ = monitor.refresh.try_send(());
         }
@@ -240,14 +247,29 @@ impl Desktop {
         if self.action.is_some() {
             return;
         }
-        if let Some(config) = self.config.clone() {
-            self.saving = matches!(action, Action::Save(_));
-            self.previewing = matches!(action, Action::AniList { apply: false });
-            if matches!(action, Action::AniList { .. } | Action::Count { .. }) {
-                self.anilist_preview = false;
-            }
-            self.action = Some(background(ctx, move || action.run(&config)));
+        if matches!(action, Action::Setup { .. }) {
+            // The wizard's final review is the confirmation.
+            self.execute(ctx, action);
+        } else {
+            self.decision = Some(Decision::Action(action));
         }
+    }
+
+    fn execute(&mut self, ctx: &Context, action: Action) {
+        let config = self.config.clone().unwrap_or_else(|| Config {
+            path: self.path.clone().into(),
+            text: String::new(),
+        });
+        self.saving = matches!(action, Action::Save(_) | Action::Setup { .. });
+        self.previewing = matches!(action, Action::AniList { apply: false });
+        if matches!(action, Action::AniList { .. } | Action::Count { .. }) {
+            self.anilist_preview = false;
+        }
+        self.action = Some(background(ctx, move || action.run(&config)));
+    }
+
+    fn ask_check(&mut self, query: Query, title: &'static str, body: &'static str) {
+        self.decision = Some(Decision::Inspect(query, title, body));
     }
 
     fn tick(&mut self, ctx: &Context) {
@@ -265,9 +287,15 @@ impl Desktop {
         if self.action.as_ref().is_some_and(|job| job.is_finished()) {
             let result = finish(self.action.take().unwrap());
             if result.is_ok() && self.saving {
-                let path = self.config.as_ref().unwrap().path.clone();
+                let from_setup = self.wizard.is_some();
+                let path = self
+                    .config
+                    .as_ref()
+                    .map_or_else(|| self.path.clone().into(), |c| c.path.clone());
                 self.open(ctx, path);
-                self.go(Page::Settings);
+                if !from_setup && self.pool.is_some() {
+                    self.go(Page::Settings);
+                }
             }
             if self.previewing {
                 self.anilist_preview = result.is_ok();
@@ -276,11 +304,18 @@ impl Desktop {
             if !self.dirty() {
                 self.confirm_quit = false;
             }
-            self.message = Some(result.unwrap_or_else(|error| format!("Action failed\n\n{error}")));
-            if matches!(self.query, Some(Query::Wake(_))) {
-                self.request(None);
+            self.message = Some(
+                result
+                    .unwrap_or_else(|error| Message::error("Couldn’t finish that request", error)),
+            );
+            // Re-read the saved list after edits, but never repeat a drive
+            // probe just because an unrelated background action finished.
+            match self.query {
+                Some(Query::Wake(_)) if self.data.is_some() => self.request(None),
+                Some(Query::Plan | Query::Migration | Query::Encryption | Query::Wake(_)) => (),
+                _ => self.updated = None,
             }
-            self.refresh();
+            self.refresh_drives();
         }
         if self
             .worker
@@ -337,29 +372,39 @@ impl Desktop {
                 ctx.send_viewport_cmd(ViewportCommand::Close);
             }
         }
-        if self.confirm_quit || self.message.is_some() {
+        if self.confirm_quit
+            || self.message.is_some()
+            || self.decision.is_some()
+            || self.wizard.is_some()
+        {
             return;
         }
-        for (page, _, key) in PAGES {
-            if pressed(key) && (page == Page::Settings || self.pool.is_some()) {
+        for (page, key) in SHORTCUTS {
+            if pressed(key) && self.pool.is_some() {
                 self.go(page);
             }
         }
         if pressed(Key::R) {
-            if self.page == Page::Settings && !self.dirty() && self.action.is_none() {
+            if matches!(self.page, Page::Settings | Page::Files)
+                && !self.dirty()
+                && self.action.is_none()
+            {
                 self.open(ctx, self.path.clone().into());
-                self.go(Page::Settings);
+                self.go(Page::Files);
             } else {
                 self.refresh();
             }
         }
         if pressed(Key::F) && self.pool.is_some() {
-            if !matches!(self.page, Page::Library | Page::Audit | Page::Wake) {
+            if !matches!(
+                self.page,
+                Page::Library | Page::Audit | Page::Wake | Page::Missing | Page::Counts
+            ) {
                 self.go(Page::Library);
             }
             self.focus = true;
         }
-        if pressed(Key::S) && self.page == Page::Settings && self.dirty() {
+        if pressed(Key::S) && matches!(self.page, Page::Settings | Page::Files) && self.dirty() {
             self.start(ctx, Action::Save(self.draft.clone()));
         }
     }
@@ -381,17 +426,50 @@ impl Desktop {
             if modal.inner || modal.should_close() {
                 self.confirm_quit = false;
             }
-        } else if let Some(text) = &self.message {
+        } else if let Some(message) = &self.message {
             let modal = Modal::new("result".into()).show(ctx, |ui| {
-                ui.set_width((ctx.screen_rect().width() * 0.7).min(740.));
-                headline(ui, "hddctl");
+                ui.set_width((ctx.screen_rect().width() * 0.68).min(560.));
+                headline(ui, &message.title);
+                ui.label(&message.body);
                 ScrollArea::vertical()
-                    .max_height(ctx.screen_rect().height() * 0.60)
-                    .show(ui, |ui| report(ui, text));
+                    .max_height(ctx.screen_rect().height() * 0.48)
+                    .show(ui, |ui| details(ui, &message.details));
                 ui.add(primary("Close")).clicked()
             });
             if modal.inner || modal.should_close() {
                 self.message = None;
+            }
+        } else if let Some(decision) = &self.decision {
+            let (label, body) = match decision {
+                Decision::Action(action) => action.confirmation(),
+                Decision::Inspect(_, label, body) => (*label, body.to_string()),
+            };
+            let mut accept = false;
+            let modal = Modal::new("confirm".into()).show(ctx, |ui| {
+                ui.set_width(435.);
+                headline(ui, format!("{label}?"));
+                ui.label(body);
+                ui.horizontal_wrapped(|ui| {
+                    let cancel = ui.button("Cancel").clicked();
+                    accept = ui.add(primary(label)).clicked();
+                    cancel
+                })
+                .inner
+            });
+            if modal.inner || modal.should_close() {
+                self.decision = None;
+            } else if accept {
+                match self.decision.take().unwrap() {
+                    Decision::Action(action) => self.execute(ctx, action),
+                    Decision::Inspect(query, _, _) => {
+                        match query {
+                            Query::Audit(Section::Missing) => self.go(Page::Missing),
+                            Query::Audit(Section::All) => self.go(Page::Audit),
+                            _ => (),
+                        }
+                        self.request(Some(query));
+                    }
+                }
             }
         }
     }
@@ -407,109 +485,7 @@ impl eframe::App for Desktop {
     fn update(&mut self, ctx: &Context, _: &mut eframe::Frame) {
         self.tick(ctx);
         self.shortcuts(ctx);
-        let rect = ctx.screen_rect();
-        ctx.layer_painter(LayerId::background()).image(
-            self.frost.id(),
-            rect,
-            Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)),
-            WHITE,
-        );
-        SidePanel::left("rail")
-            .resizable(false)
-            .exact_width(202.)
-            .frame(
-                Frame::new()
-                    .inner_margin(15)
-                    .fill(Color32::from_black_alpha(125)),
-            )
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    mark(ui);
-                    ui.label(RichText::new("hddctl").size(23.).strong());
-                });
-                ui.add_space(16.);
-                for (index, (page, name, _)) in PAGES.iter().enumerate() {
-                    if index == 4 {
-                        ui.separator();
-                    }
-                    ui.add_enabled_ui(self.pool.is_some() || *page == Page::Settings, |ui| {
-                        if nav(ui, index, name, *page == self.page) {
-                            self.go(*page);
-                        }
-                    });
-                }
-                ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
-                    if ui
-                        .add(
-                            Label::new(
-                                RichText::new(if self.dirty() {
-                                    "Unsaved changes"
-                                } else {
-                                    "Configuration"
-                                })
-                                .color(MUTED),
-                            )
-                            .sense(Sense::click()),
-                        )
-                        .clicked()
-                    {
-                        self.go(Page::Settings);
-                    }
-                    let current = self
-                        .config
-                        .as_ref()
-                        .map(|c| c.path.to_string_lossy())
-                        .unwrap_or_else(|| self.path.as_str().into());
-                    ui.add(
-                        Label::new(RichText::new(current.as_ref()).monospace().size(12.))
-                            .truncate(),
-                    )
-                    .on_hover_text(current.as_ref());
-                });
-            });
-        CentralPanel::default()
-            .frame(Frame::new().inner_margin(22))
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    let title = PAGES.iter().find(|p| p.0 == self.page).unwrap().1;
-                    ui.heading(title);
-                    ui.painter().text(
-                        ui.max_rect().center_top() + vec2(0., 16.),
-                        Align2::CENTER_CENTER,
-                        Local::now().format("%H:%M:%S").to_string(),
-                        FontId::monospace(18.),
-                        WHITE,
-                    );
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if self.page != Page::Settings
-                            && ui.button("Refresh").on_hover_text("Ctrl+R").clicked()
-                        {
-                            self.refresh();
-                        }
-                        if self.worker.is_some() || self.action.is_some() {
-                            ui.spinner();
-                        }
-                    });
-                });
-                if self.action.is_some() {
-                    caption(ui, "Working…");
-                }
-                ui.add_space(10.);
-                let t = (self.entered.elapsed().as_secs_f32() / 0.18).min(1.);
-                if t < 1. {
-                    ctx.request_repaint();
-                    ui.set_opacity(1. - (1. - t).powi(3));
-                }
-                ScrollArea::vertical()
-                    .id_salt(self.page)
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        if let Some(error) = &self.error {
-                            glass(ui, |ui| report(ui, error));
-                        }
-                        self.content(ui);
-                    });
-            });
+        self.layout(ctx);
         self.dialogs(ctx);
     }
 }
