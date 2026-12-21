@@ -13,9 +13,17 @@ use std::path::{Path, PathBuf};
 #[derive(Default)]
 pub struct LinuxHost {
     devices: Linux,
+    passive: bool,
 }
 
 impl LinuxHost {
+    pub(crate) fn passive() -> Self {
+        Self {
+            passive: true,
+            ..Self::default()
+        }
+    }
+
     pub fn spin_up(&self, block: &Block) -> Result<()> {
         verify_node(block)?;
         if self.devices.spin(block) == crate::devices::Spin::Active {
@@ -37,7 +45,11 @@ impl LinuxHost {
 
 impl Host for LinuxHost {
     fn disks(&self) -> Result<Vec<Block>> {
-        self.devices.disks()
+        if self.passive {
+            self.devices.passive_disks()
+        } else {
+            self.devices.disks()
+        }
     }
 
     fn mounts(&self) -> Result<Vec<Mount>> {

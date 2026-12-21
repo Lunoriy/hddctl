@@ -1,6 +1,7 @@
 use crate::activity::Watch;
 use crate::catalog::Catalog;
 use crate::devices::{Block as Device, Linux, Spin};
+use crate::fans::TemperatureCache;
 use crate::io_stats::{Bytes, HEAT_INTERVAL, Heat, HeatSampler};
 use crate::playback::unix_now;
 use crate::pool::{Pool, matching_disk, merge_mount, mounted_drive};
@@ -40,13 +41,15 @@ fn poll_disks(
     linux: &Linux,
     disks: &[Device],
     free_cache: &mut HashMap<String, (u64, u128)>,
+    temperatures: &mut TemperatureCache,
 ) -> Result<Vec<DiskRow>> {
     let mounts = linux.mounts()?;
     let cold = Catalog::cold_serials(&pool.catalog, pool.cold_shelf_days, unix_now()?)?;
     let mut rows = Vec::with_capacity(pool.drives.len());
     for drive in &pool.drives {
         let disk = matching_disk(drive, disks)?;
-        let (spin, temperature) = disk.map_or((Spin::Missing, None), |disk| linux.telemetry(disk));
+        let reading = temperatures.observe(&drive.serial, linux, disk);
+        let spin = reading.spin;
         let mut free = None;
         let mut cached = false;
         let mounted = mounted_drive(drive, disks, &mounts);
@@ -70,7 +73,7 @@ fn poll_disks(
             name: drive.name.clone(),
             serial: drive.serial.clone(),
             spin,
-            temperature,
+            temperature: reading.millidegrees,
             free,
             cached,
             cold: disk.is_some() && matches!(mounted, Ok(None)) && cold.contains(&drive.serial),
@@ -108,9 +111,10 @@ fn dashboard(terminal: &mut DefaultTerminal, pool: Arc<Pool>) -> Result<()> {
     thread::spawn(move || {
         let linux = Linux::default();
         let mut free_cache = HashMap::new();
+        let mut temperatures = TemperatureCache::new(&config);
         loop {
-            let snapshot = linux.disks().and_then(|disks| {
-                let rows = poll_disks(&config, &linux, &disks, &mut free_cache)?;
+            let snapshot = linux.passive_disks().and_then(|disks| {
+                let rows = poll_disks(&config, &linux, &disks, &mut free_cache, &mut temperatures)?;
                 Ok((rows, disks))
             });
             if let Err(mpsc::TrySendError::Disconnected(_)) = snapshots.try_send(snapshot) {
@@ -265,7 +269,11 @@ fn display_path(path: &Path) -> String {
     display
 }
 
-fn heat_cells(history: Option<&VecDeque<Bytes>>, width: usize, reading: bool) -> Line<'static> {
+fn heat_cells(
+    history: Option<&VecDeque<Option<Bytes>>>,
+    width: usize,
+    reading: bool,
+) -> Line<'static> {
     let hue = if reading { Color::Cyan } else { Color::Yellow };
     let start = crate::io_stats::HISTORY.saturating_sub(history.map_or(0, VecDeque::len));
     let spans: Vec<_> = (0..width)
@@ -273,7 +281,7 @@ fn heat_cells(history: Option<&VecDeque<Bytes>>, width: usize, reading: bool) ->
             let lower = col * crate::io_stats::HISTORY / width;
             let upper = (col + 1) * crate::io_stats::HISTORY / width;
             let peak = (lower..upper)
-                .filter_map(|index| history?.get(index.checked_sub(start)?))
+                .filter_map(|index| history?.get(index.checked_sub(start)?)?.as_ref())
                 .map(|bytes| if reading { bytes.read } else { bytes.written })
                 .max();
             let (glyph, color) = match peak {
@@ -314,7 +322,7 @@ fn render(
         let rows = disks.iter().map(|disk| {
             let spin = match disk.spin {
                 Spin::Active => "Active",
-                Spin::Standby => "Standby",
+                Spin::Standby => "Sleeping",
                 Spin::Unknown => "Unknown",
                 Spin::Missing => "Missing",
             };
@@ -396,10 +404,10 @@ mod tests {
         };
         heat.history.insert(
             "s1".into(),
-            VecDeque::from([Bytes {
+            VecDeque::from([Some(Bytes {
                 read: 8_000_000,
                 written: 320_000,
-            }]),
+            })]),
         );
         terminal
             .draw(|frame| render(frame, disks, &heat, current, "", &mut TableState::default()))?;
@@ -437,7 +445,7 @@ mod tests {
                 name: "d2".into(),
                 serial: "s2".into(),
                 spin: Spin::Standby,
-                temperature: None,
+                temperature: Some(33_500),
                 free: Some(5 << 30),
                 cached: true,
                 cold: true,
@@ -449,7 +457,8 @@ mod tests {
             "Active",
             "36.5 °C",
             "d2",
-            "Standby",
+            "Sleeping",
+            "33.5 °C",
             "5.0 GiB *",
             "Cold shelf",
             "Frieren - 12.mkv",

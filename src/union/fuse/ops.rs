@@ -1,7 +1,7 @@
 use super::PoolFs;
 use fuser::{
     Filesystem, ReplyAttr, ReplyCreate, ReplyData, ReplyDirectory, ReplyEmpty, ReplyEntry,
-    ReplyOpen, ReplyStatfs, ReplyWrite, Request, TimeOrNow,
+    ReplyOpen, ReplyStatfs, ReplyWrite, ReplyXattr, Request, TimeOrNow,
 };
 use std::ffi::OsStr;
 use std::time::SystemTime;
@@ -13,6 +13,30 @@ impl Filesystem for PoolFs {
 
     fn getattr(&mut self, req: &Request<'_>, ino: u64, fh: Option<u64>, reply: ReplyAttr) {
         self.getattr_inner(req, ino, fh, reply);
+    }
+
+    fn getxattr(&mut self, _: &Request<'_>, ino: u64, name: &OsStr, size: u32, reply: ReplyXattr) {
+        if name != "user.hddctl.basepath" {
+            return reply.error(libc::ENODATA);
+        }
+        let Some(path) = self.inodes.path(ino).map(std::path::PathBuf::from) else {
+            return reply.error(libc::ENOENT);
+        };
+        let (branch, _, _) = match self.find_metadata(&path) {
+            Ok(found) => found,
+            Err(code) => return reply.error(code),
+        };
+        let value = self.layout.branches[branch]
+            .root
+            .as_os_str()
+            .as_encoded_bytes();
+        if size == 0 {
+            reply.size(value.len() as u32);
+        } else if (size as usize) < value.len() {
+            reply.error(libc::ERANGE);
+        } else {
+            reply.data(value);
+        }
     }
 
     fn setattr(

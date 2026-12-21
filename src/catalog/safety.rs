@@ -1,5 +1,5 @@
 use super::{Catalog, path_from};
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use rusqlite::{OptionalExtension, Row, params};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
@@ -166,14 +166,40 @@ impl Catalog {
         Ok(())
     }
 
-    pub(crate) fn quiet_disk(&self, serial: &str, now: i64) -> Result<bool> {
-        self.0
+    pub(crate) fn watcher_online(&self, now: i64) -> Result<bool> {
+        Ok(self.0.query_row(
+            "SELECT EXISTS(SELECT 1 FROM playback_monitor WHERE heartbeat BETWEEN ?1 AND ?2)",
+            params![now.saturating_sub(5), now],
+            |row| row.get(0),
+        )?)
+    }
+
+    pub(crate) fn recent_playback(&self, now: i64) -> Result<bool> {
+        Ok(self.0.query_row(
+            "SELECT EXISTS(SELECT 1 FROM playback_monitor WHERE heartbeat BETWEEN ?1 AND ?2)
+             AND EXISTS(SELECT 1 FROM playing_disks)",
+            params![now.saturating_sub(5), now],
+            |row| row.get(0),
+        )?)
+    }
+
+    pub(crate) fn publish_scrub_state(&self, now: i64, status: &str) -> Result<()> {
+        self.0.execute(
+            "INSERT INTO scrub_state VALUES (1, ?1, ?2) ON CONFLICT(singleton)
+             DO UPDATE SET updated_at=excluded.updated_at,status=excluded.status",
+            params![now, status],
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn scrub_state(&self, since: i64) -> Result<Option<String>> {
+        Ok(self
+            .0
             .query_row(
-                "SELECT EXISTS(SELECT 1 FROM playback_monitor WHERE heartbeat BETWEEN ?1 AND ?2)
-             AND NOT EXISTS(SELECT 1 FROM playing_disks WHERE serial=?3)",
-                params![now.saturating_sub(5), now, serial],
+                "SELECT status FROM scrub_state WHERE updated_at>=?1",
+                [since],
                 |row| row.get(0),
             )
-            .context("read playback activity")
+            .optional()?)
     }
 }

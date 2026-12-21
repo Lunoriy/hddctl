@@ -56,6 +56,7 @@ pub struct Linux {
     sys: PathBuf,
     mountinfo: PathBuf,
     hdparm: PathBuf,
+    udev: PathBuf,
 }
 
 impl Default for Linux {
@@ -69,25 +70,36 @@ impl Default for Linux {
             sys: path("HDDCTL_SYSFS", "/sys"),
             mountinfo: path("HDDCTL_MOUNTINFO", "/proc/self/mountinfo"),
             hdparm: "hdparm".into(),
+            udev: "/run/udev/data".into(),
         }
     }
 }
 
 impl Linux {
     pub fn disks(&self) -> Result<Vec<Block>> {
+        self.inventory(false)
+    }
+
+    pub(crate) fn passive_disks(&self) -> Result<Vec<Block>> {
+        self.inventory(true)
+    }
+
+    fn inventory(&self, passive: bool) -> Result<Vec<Block>> {
+        // Asking lsblk for any filesystem property can fall back to a blkid disk read.
+        let columns = if passive {
+            "PATH,TYPE,MAJ:MIN,RO"
+        } else {
+            "PATH,TYPE,SERIAL,UUID,LABEL,MAJ:MIN,RO"
+        };
         let bytes = checked(
             "lsblk",
-            [
-                "--json",
-                "--tree",
-                "--paths",
-                "--output",
-                "PATH,TYPE,SERIAL,UUID,LABEL,MAJ:MIN,RO",
-            ],
+            ["--json", "--tree", "--paths", "--output", columns],
         )?;
         let mut disks = parse_blocks(&bytes)?;
         for disk in &mut disks {
-            if disk.kind == "loop" && disk.uuid.is_none() && disk.label.is_none() {
+            if passive {
+                self.cached_properties(disk);
+            } else if disk.kind == "loop" && disk.uuid.is_none() && disk.label.is_none() {
                 let (uuid, label) = probe_filesystem(&disk.path);
                 disk.uuid = uuid;
                 disk.label = label;
@@ -102,6 +114,46 @@ impl Linux {
             .collect())
     }
 
+    fn cached_properties(&self, block: &mut Block) {
+        if let Ok(data) = fs::read_to_string(self.udev.join(format!("b{}", block.number))) {
+            let property = |name| {
+                data.lines()
+                    .filter_map(|line| line.strip_prefix("E:")?.split_once('='))
+                    .find_map(|(key, value)| (key == name).then_some(value))
+            };
+            block.serial = [
+                "SCSI_IDENT_SERIAL",
+                "ID_SCSI_SERIAL",
+                "ID_SERIAL_SHORT",
+                "ID_SERIAL",
+            ]
+            .into_iter()
+            .find_map(property)
+            .map(str::to_owned)
+            .or(block.serial.take());
+            block.uuid = property("ID_FS_UUID_ENC")
+                .map(decode_udev)
+                .or(block.uuid.take());
+            block.label = property("ID_FS_LABEL_ENC")
+                .map(decode_udev)
+                .or(block.label.take());
+        }
+        if block.serial.is_none() && block.kind == "disk" {
+            block.serial = fs::read_to_string(
+                self.sys
+                    .join("dev/block")
+                    .join(&block.number)
+                    .join("device/serial"),
+            )
+            .ok()
+            .map(|serial| serial.trim().to_owned())
+            .filter(|serial| !serial.is_empty());
+        }
+        for child in &mut block.children {
+            self.cached_properties(child);
+        }
+    }
+
     pub fn mounts(&self) -> Result<Vec<Mount>> {
         let bytes = fs::read(&self.mountinfo).context("read mountinfo")?;
         parse_mounts(&bytes)
@@ -113,6 +165,7 @@ impl Linux {
             sys,
             mountinfo,
             hdparm,
+            udev: PathBuf::new(),
         }
     }
 
@@ -154,19 +207,6 @@ impl Linux {
             Ok("suspended") => Spin::Standby,
             _ => Spin::Unknown,
         }
-    }
-
-    pub(crate) fn hottest(&self, pool: &crate::pool::Pool, disks: &[Block]) -> Result<Option<i64>> {
-        let mut highest = None;
-        for drive in &pool.drives {
-            if let Some(disk) = crate::pool::matching_disk(drive, disks)?
-                && let Some(temperature) = self.telemetry(disk).1
-            {
-                highest =
-                    Some(highest.map_or(temperature, |current: i64| current.max(temperature)));
-            }
-        }
-        Ok(highest)
     }
 
     pub(crate) fn disk_sequence(&self, disk: &Block) -> Option<u64> {
@@ -303,6 +343,26 @@ fn parse_disks(bytes: &[u8]) -> Result<Vec<Block>> {
                 || (disk.kind == "loop" && (disk.uuid.is_some() || disk.label.is_some()))
         })
         .collect())
+}
+
+fn decode_udev(value: &str) -> String {
+    let mut remaining = value.as_bytes();
+    let mut decoded = Vec::with_capacity(remaining.len());
+    while let [first, ..] = remaining {
+        if let [b'\\', b'x', high, low, rest @ ..] = remaining
+            && let (Some(high), Some(low)) = (
+                char::from(*high).to_digit(16),
+                char::from(*low).to_digit(16),
+            )
+        {
+            decoded.push((high * 16 + low) as u8);
+            remaining = rest;
+        } else {
+            decoded.push(*first);
+            remaining = &remaining[1..];
+        }
+    }
+    String::from_utf8_lossy(&decoded).into_owned()
 }
 
 fn parse_spin(bytes: &[u8]) -> Spin {
@@ -469,6 +529,7 @@ mod tests {
             sys: root.path().into(),
             mountinfo: root.path().join("mountinfo"),
             hdparm: root.path().join("hdparm"),
+            udev: root.path().join("udev"),
         };
         let disk = Block {
             path: "/dev/sda".into(),
@@ -523,9 +584,27 @@ printf ' drive state is: %s\n' "$(cat state)"
         fs::write(root.path().join("state"), "active/idle")?;
         assert_eq!(linux.telemetry(&disk), (Spin::Active, Some(37_000)));
         assert!(watch.read(&mut events)? > 0);
+        let mut pool: crate::pool::Pool = toml::from_str(r#"merged = "/pool""#)?;
+        pool.catalog = root.path().join("catalog");
+        let mut cache = crate::fans::TemperatureCache::new(&pool);
+        assert_eq!(
+            cache.observe("SERIAL", &linux, Some(&disk)).millidegrees,
+            Some(37_000)
+        );
+        assert!(watch.read(&mut events)? > 0);
+        drop(cache);
+        fs::write(root.path().join("state"), "sleeping")?;
+        let mut restarted = crate::fans::TemperatureCache::new(&pool);
+        let reading = restarted.observe("SERIAL", &linux, Some(&disk));
+        assert_eq!(reading.spin, Spin::Standby);
+        assert_eq!(reading.millidegrees, Some(37_000));
+        assert_eq!(
+            watch.read(&mut events).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
         assert_eq!(
             fs::read_to_string(root.path().join("calls"))?,
-            "-C /dev/sda\n".repeat(3)
+            "-C /dev/sda\n".repeat(5)
         );
         Ok(())
     }
@@ -539,6 +618,7 @@ printf ' drive state is: %s\n' "$(cat state)"
             sys: root.path().join("sys"),
             mountinfo: root.path().join("mountinfo"),
             hdparm: root.path().join("hdparm"),
+            udev: root.path().join("udev"),
         };
         fs::write(
             &linux.hdparm,
@@ -550,7 +630,7 @@ esac
 "#,
         )?;
         fs::set_permissions(&linux.hdparm, fs::Permissions::from_mode(0o755))?;
-        let pool: crate::pool::Pool = toml::from_str(
+        let mut pool: crate::pool::Pool = toml::from_str(
             r#"
             merged = "/pool"
             [[drives]]
@@ -567,6 +647,7 @@ esac
             mount = "/d3"
         "#,
         )?;
+        pool.catalog = root.path().join("catalog");
         let mut disks = Vec::new();
         for (serial, device, number, temperature) in [
             ("A", "/dev/sda", "8:0", "36250"),
@@ -594,8 +675,22 @@ esac
                 children: Vec::new(),
             });
         }
-        assert_eq!(linux.hottest(&pool, &disks)?, Some(41_375));
-        assert_eq!(linux.hottest(&pool, &disks[1..2])?, None);
+        assert_eq!(
+            crate::fans::TemperatureCache::new(&pool)
+                .read(&pool, &linux, &disks)?
+                .into_iter()
+                .filter_map(|row| row.awake())
+                .max(),
+            Some(41_375)
+        );
+        assert_eq!(
+            crate::fans::TemperatureCache::new(&pool)
+                .read(&pool, &linux, &disks[1..2])?
+                .into_iter()
+                .filter_map(|row| row.awake())
+                .max(),
+            None
+        );
         Ok(())
     }
 

@@ -29,8 +29,23 @@ fn reads_bpftrace_map_lines_and_aggregates_partitions() -> Result<()> {
             written: 65_536
         }
     );
-    let idle = parser.line("hddctl tick").unwrap();
-    assert!(idle.is_empty());
+    for line in [
+        "@read[8, 0]: 262144",
+        "@read[8, 1]: 4608",
+        "@read[8, 16]: 1024",
+        "@write[8, 1]: 65536",
+    ] {
+        parser.line(line);
+    }
+    let second = parser.line("hddctl tick").unwrap();
+    assert_eq!(second["8:0"], Bytes::default());
+    assert_eq!(
+        second["8:1"],
+        Bytes {
+            read: 512,
+            written: 0
+        }
+    );
 
     let pool: Pool = toml::from_str(
         r#"
@@ -49,10 +64,10 @@ fn reads_bpftrace_map_lines_and_aggregates_partitions() -> Result<()> {
     sampler.push(&pool, &[drive], &sample, Source::Bpftrace);
     assert_eq!(
         sampler.heat.history["A"][0],
-        Bytes {
+        Some(Bytes {
             read: 266_240,
             written: 65_536
-        }
+        })
     );
     Ok(())
 }
@@ -83,7 +98,8 @@ fn falls_back_to_whole_disk_sector_deltas_and_bounds_history() -> Result<()> {
         &stats,
         "8 0 sda 12 0 100 5 9 0 80 4 0 12 9\n8 1 sda1 12 0 100 5 9 0 80 4 0 12 9\n",
     )?;
-    sampler.tick_from(&pool, &disks, &stats);
+    let initial = sampler.tick_from(&pool, &disks, &stats);
+    assert_eq!(initial.history["A"].back(), Some(&None));
     assert!(sampler.bpf.is_none());
     fs::write(
         &stats,
@@ -93,10 +109,10 @@ fn falls_back_to_whole_disk_sector_deltas_and_bounds_history() -> Result<()> {
     assert_eq!(frame.source, Source::Diskstats);
     assert_eq!(
         frame.history["A"].back(),
-        Some(&Bytes {
+        Some(&Some(Bytes {
             read: 6144,
             written: 3072
-        })
+        }))
     );
     for _ in 0..120 {
         sampler.tick_from(&pool, &disks, &stats);
@@ -108,7 +124,7 @@ fn falls_back_to_whole_disk_sector_deltas_and_bounds_history() -> Result<()> {
     )?;
     assert_eq!(
         sampler.tick_from(&pool, &disks, &stats).history["A"].back(),
-        Some(&Bytes::default())
+        Some(&None)
     );
     fs::remove_file(&stats)?;
     assert_eq!(
@@ -149,4 +165,63 @@ fn durable_intervals_do_not_treat_counter_resets_or_unobserved_time_as_spun() {
     assert_eq!(after.interval("A", &before).unwrap().spun, None);
     after.sequence = Some(11);
     assert!(after.interval("A", &before).is_none());
+}
+
+#[test]
+fn heat_uses_the_bpftrace_subprocess_and_clears_fallback_history() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir()?;
+    let script = dir.path().join("bpftrace");
+    fs::write(
+        &script,
+        r#"#!/bin/sh
+case "$5" in
+  *tracepoint:block:block_rq_complete*) ;;
+  *) exit 1;;
+esac
+[ "$2" = -B ] && [ "$3" = none ] || exit 1
+printf '%s\n' '@read[8, 0]: 2048' 'hddctl tick'
+read -r unused
+exec sleep 30
+"#,
+    )?;
+    // Keep the stub alive after stdout so the sampler can select it.
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755))?;
+    let pool: Pool = toml::from_str(
+        r#"
+        merged = "/pool"
+        [[drives]]
+        name = "d1"
+        serial = "A"
+        mount = "/disk"
+    "#,
+    )?;
+    let stats = dir.path().join("diskstats");
+    fs::write(&stats, "8 0 sda 1 0 99 0 0 0 0 0 0 0 0\n")?;
+    let mut sampler = HeatSampler::new(false);
+    let disks = [disk("A", "8:0")];
+    assert_eq!(
+        sampler.tick_from(&pool, &disks, &stats).source,
+        Source::Diskstats
+    );
+    sampler.bpf = Some(bpf::Stream::launch(script.as_os_str())?);
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let heat = sampler.tick_from(&pool, &disks, &stats);
+        if heat.source == Source::Bpftrace {
+            assert_eq!(
+                heat.history["A"],
+                VecDeque::from([Some(Bytes {
+                    read: 2048,
+                    written: 0
+                })])
+            );
+            return Ok(());
+        }
+        anyhow::ensure!(
+            std::time::Instant::now() < deadline,
+            "bpftrace subprocess never became active"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }

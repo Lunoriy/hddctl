@@ -1,5 +1,5 @@
 #[test]
-fn fake_sysfs_sleeping_disk_stays_asleep_without_smartctl() -> Result<()> {
+fn fake_sysfs_sleeping_disk_uses_cached_temperature_and_smart_without_probing() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let root = temp.path();
     let sysfs = root.join("sys");
@@ -13,9 +13,16 @@ fn fake_sysfs_sleeping_disk_stays_asleep_without_smartctl() -> Result<()> {
     )?;
     write_script(&bin.join("lsblk"), "cat \"$FIXTURE_LSBLK\"")?;
     let log = root.join("hdparm.log");
+    let power = root.join("power-state");
+    fs::write(&power, "active/idle")?;
     write_script(
         &bin.join("hdparm"),
-        &format!("printf '%s\\n' \"$*\" >> '{}'\nexit 1", log.display()),
+        &format!(
+            r#"printf '%s\n' "$*" >> '{}'
+printf ' drive state is: %s\n' "$(cat '{}')""#,
+            log.display(),
+            power.display(),
+        ),
     )?;
     let marker = root.join("smartctl-called");
     write_script(
@@ -33,21 +40,43 @@ fn fake_sysfs_sleeping_disk_stays_asleep_without_smartctl() -> Result<()> {
             &[("d1", "SLEEP-1", &root.join("mnt"), None, None)],
         ),
     )?;
-    let output = hddctl_command(root)
-        .args(["--config", config.to_str().unwrap(), "health"])
-        .env("PATH", fake_path(&bin)?)
-        .env("FIXTURE_LSBLK", &fixture)
-        .env("SMART_JSON", &smart)
-        .env("HDDCTL_SYSFS", &sysfs)
-        .output()?;
-    let stdout = String::from_utf8(success(output)?)?;
-    ensure!(stdout.contains("standby"), "unexpected health output: {stdout}");
+    let sensor = sysfs.join("dev/block/8:0/device/hwmon/hwmon0");
+    fs::create_dir_all(&sensor)?;
+    fs::write(sensor.join("name"), "drivetemp\n")?;
+    fs::write(sensor.join("temp1_input"), "37000")?;
+    let run = |command: &str| {
+        hddctl_command(root)
+            .args(["--config", config.to_str().unwrap(), command])
+            .env("PATH", fake_path(&bin)?)
+            .env("FIXTURE_LSBLK", &fixture)
+            .env("SMART_JSON", &smart)
+            .env("HDDCTL_SYSFS", &sysfs)
+            .output()
+            .map_err(anyhow::Error::from)
+    };
+    ensure!(String::from_utf8(success(run("health")?)?)?.contains("[sampled]"));
+    ensure!(marker.exists(), "SMART fixture was not read while active");
+    fs::remove_file(&marker)?;
+    ensure!(String::from_utf8(success(run("temp")?)?)?.contains("37000"));
+
+    fs::write(&power, "sleeping")?;
+    fs::write(sensor.join("temp1_input"), "62000")?;
+    let health = String::from_utf8(success(run("health")?)?)?;
     ensure!(
-        !marker.exists(),
-        "smartctl was called for a sleeping disk"
+        health.contains("sleeping, cached SMART"),
+        "unexpected health output: {health}"
+    );
+    ensure!(!marker.exists(), "smartctl was called for a sleeping disk");
+    let temp = String::from_utf8(success(run("temp")?)?)?;
+    ensure!(
+        temp.contains("37000 m°C [sleeping]"),
+        "unexpected temperature: {temp}"
     );
     let calls = fs::read_to_string(&log)?;
-    ensure!(calls.contains("-C /dev/sda"), "hdparm state read was skipped: {calls}");
+    ensure!(
+        calls == "-C /dev/sda\n".repeat(4),
+        "unexpected hdparm calls: {calls}"
+    );
     Ok(())
 }
 

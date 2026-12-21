@@ -134,17 +134,35 @@ fn assess_drive(
                     catalog.save_smart(&drive.serial, &sample)?;
                     "sampled".into()
                 }
-                Ok(None) => "standby".into(),
+                Ok(None) => "sleeping".into(),
                 Err(error) => format!("SMART unavailable ({error:#})"),
             },
-            Spin::Standby => "standby".into(),
+            Spin::Standby => "sleeping".into(),
             _ => "power state unknown".into(),
         },
         Ok(None) => "disk missing".into(),
         Err(error) => error.to_string(),
     };
-    let assessment =
-        assess(&catalog.smart_history(&drive.serial, now.saturating_sub(HISTORY), now)?);
+    let samples = catalog.smart_history(&drive.serial, now.saturating_sub(HISTORY), now)?;
+    let assessment = assess(&samples);
+    let probe = if probe == "sleeping" {
+        samples.last().map_or_else(
+            || "sleeping, no cached SMART sample".into(),
+            |sample| {
+                let mut cached =
+                    format!("sleeping, cached SMART sample at Unix time {}", sample.at);
+                if let Some(temp) = sample.temperature {
+                    cached.push_str(&format!(", {temp} °C"));
+                }
+                if let Some(hours) = sample.power_on_hours {
+                    cached.push_str(&format!(", {hours} power-on hours"));
+                }
+                cached
+            },
+        )
+    } else {
+        probe
+    };
     notify(pool, drive, catalog, &assessment, now)?;
     Ok((assessment, probe))
 }
@@ -176,7 +194,7 @@ fn notify(
 pub fn show(pool: &Pool, mut output: impl Write) -> Result<()> {
     let catalog = Catalog::open_write(&pool.catalog)?;
     let linux = Linux::default();
-    let disks = match linux.disks() {
+    let disks = match linux.passive_disks() {
         Ok(disks) => disks,
         Err(error) => {
             eprintln!("Disk inventory unavailable: {error:#}");
@@ -209,7 +227,7 @@ fn collect_loop(pool: &Pool, stop: Receiver<()>) -> Result<()> {
     let catalog = Catalog::open_write(&pool.catalog)?;
     let linux = Linux::default();
     loop {
-        match linux.disks() {
+        match linux.passive_disks() {
             Ok(disks) => {
                 for drive in &pool.drives {
                     if !matches!(stop.try_recv(), Err(mpsc::TryRecvError::Empty)) {

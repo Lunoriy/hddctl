@@ -59,8 +59,14 @@ pub struct Pool {
     pub cold_shelf_days: u32,
     #[serde(default)]
     pub binge_cache: bool,
+    #[serde(default = "default_binge_cache_path")]
+    pub binge_cache_path: PathBuf,
+    #[serde(default = "default_binge_cache_max_bytes")]
+    pub binge_cache_max_bytes: u64,
     #[serde(default)]
     pub habit_spin_up: bool,
+    #[serde(default = "default_habit_lead_minutes")]
+    pub habit_lead_minutes: u16,
     #[serde(default = "default_playback_state")]
     pub playback_state: PathBuf,
     #[serde(default)]
@@ -111,6 +117,18 @@ fn default_cold_shelf_days() -> u32 {
     30
 }
 
+fn default_binge_cache_path() -> PathBuf {
+    "binge-cache".into()
+}
+
+fn default_binge_cache_max_bytes() -> u64 {
+    16 * 1024 * 1024 * 1024
+}
+
+fn default_habit_lead_minutes() -> u16 {
+    3
+}
+
 fn default_playback_state() -> PathBuf {
     "playback-state.json".into()
 }
@@ -131,11 +149,12 @@ impl Pool {
 
     pub(crate) fn from_text(path: &Path, file: &str) -> Result<Self> {
         let mut pool: Self = toml::from_str(file)?;
-        pool.validate()?;
         let directory = path.parent().unwrap_or_else(|| Path::new(""));
         pool.catalog = directory.join(pool.catalog);
         pool.views = directory.join(pool.views);
         pool.playback_state = directory.join(pool.playback_state);
+        pool.binge_cache_path = directory.join(pool.binge_cache_path);
+        pool.validate()?;
         ensure!(
             pool.catalog != pool.playback_state,
             "catalog and playback state must use different files"
@@ -145,6 +164,14 @@ impl Pool {
 
     pub(crate) fn validate(&self) -> Result<()> {
         self.scrub.validate()?;
+        ensure!(
+            (1..=60).contains(&self.habit_lead_minutes),
+            "habit_lead_minutes must be between 1 and 60"
+        );
+        ensure!(
+            !self.binge_cache || self.binge_cache_max_bytes > 0,
+            "binge_cache_max_bytes must be positive when binge_cache is enabled"
+        );
         let mut names = HashSet::new();
         let mut serials = HashSet::new();
         let mut uuids = HashSet::new();
