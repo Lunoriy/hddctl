@@ -48,15 +48,19 @@ jobs:
       - name: Build integration suite with FUSE
         run: cargo test --locked --features fuse --test integration --no-run
       - name: Run integration suite as root
-        timeout-minutes: 3
+        timeout-minutes: 4
         run: |
           binary=$(find "$CARGO_TARGET_DIR/debug/deps" -maxdepth 1 -type f -executable -name 'integration-*' | head -n 1)
           test -n "$binary"
           set +e
-          sudo env HDDCTL_REQUIRE_INTEGRATION=1 timeout --kill-after=10s 75s "$binary" --nocapture --test-threads=1 2>&1 | tee integration.log
-          status=${PIPESTATUS[0]}
+          selftest=selftest_checks_fuse_transfer_and_views_and_cleans_up
+          sudo env HDDCTL_REQUIRE_INTEGRATION=1 timeout --kill-after=10s 75s "$binary" --nocapture --exact "$selftest" 2>&1 | tee integration.log
+          selftest_status=${PIPESTATUS[0]}
+          sudo env HDDCTL_REQUIRE_INTEGRATION=1 timeout --kill-after=10s 75s "$binary" --nocapture --test-threads=1 --skip "$selftest" 2>&1 | tee -a integration.log
+          suite_status=${PIPESTATUS[0]}
+          status=$((selftest_status != 0 ? selftest_status : suite_status))
           if [ "$status" -ne 0 ]; then
-            while IFS= read -r line; do echo "::error title=integration::$line"; done < <(grep -E -i 'panicked|FAILED|Error:|integration prerequisite|^test result|^failures:|^----|^thread' integration.log || tail -n 40 integration.log)
+            while IFS= read -r line || [ -n "$line" ]; do echo "::error title=integration::$line"; done < <(tail -n 40 integration.log)
           fi
           exit "$status"
 
