@@ -45,7 +45,14 @@ pub(crate) fn plan_wake(pool: &Pool, host: &impl Host, drive: &Drive) -> Result<
             paths.push(candidate.mount.as_path());
         }
     }
-    let desired = Merge::desired(paths);
+    let desired = if pool.fuse.enabled {
+        Merge {
+            branches: String::new(),
+            create_policy: CREATE_POLICY.into(),
+        }
+    } else {
+        Merge::desired(paths)
+    };
     let mut actions = Vec::new();
     let mounted = match inspect_drive(drive, disk, &mounts, host)? {
         State::Mounted => false,
@@ -92,7 +99,14 @@ pub fn shelve(pool: &Pool, host: &mut impl Host, drive: &Drive) -> Result<bool> 
             paths.push(candidate.mount.as_path());
         }
     }
-    let desired = Merge::desired(paths);
+    let desired = if pool.fuse.enabled {
+        Merge {
+            branches: String::new(),
+            create_policy: CREATE_POLICY.into(),
+        }
+    } else {
+        Merge::desired(paths)
+    };
     let detach = merge_change(pool, &actual, &desired);
     let unmount = expected.map(|_| Action::Unmount(drive.mount.clone()));
     let actions: Vec<_> = detach.iter().chain(unmount.iter()).cloned().collect();
@@ -119,6 +133,9 @@ pub fn shelve(pool: &Pool, host: &mut impl Host, drive: &Drive) -> Result<bool> 
 }
 
 fn current_merge(pool: &Pool, mounts: &[Mount], host: &impl Host) -> Result<Option<Merge>> {
+    if pool.fuse.enabled {
+        return Ok(None);
+    }
     merge_mount(&pool.merged, mounts)?
         .map(|_| host.merge(&pool.merged))
         .transpose()

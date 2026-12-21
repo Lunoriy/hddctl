@@ -5,7 +5,7 @@ use hddctl::devices::Linux;
 use hddctl::playback::{self, unix_now};
 use hddctl::pool::{self, LinuxHost, Pool, mounted_drive};
 use hddctl::tui;
-use hddctl::{catalog, fans, health, intake, integrity, report, scrub, verify, views, wrapped};
+use hddctl::{catalog, fans, health, intake, integrity, report, scrub, union, verify, views, wrapped};
 use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -38,6 +38,8 @@ enum Command {
         #[arg(long, value_name = "SERIAL", conflicts_with = "dry_run")]
         prepare: Vec<String>,
     },
+    /// Mount the merged pool with the built-in FUSE filesystem.
+    Mount,
     /// Update the catalog from a configured drive's mount.
     Scan { drive: String },
     /// Report what would be lost if a configured drive failed.
@@ -195,6 +197,7 @@ fn main() -> Result<ExitCode> {
             io::stdout().flush()?;
             plan.apply(&config, &mut host, &prepare)?;
         }
+        Command::Mount => union::mount(&config)?,
         Command::Scan { drive } => {
             let drive = config.drive(&drive)?;
             let linux = Linux::default();
