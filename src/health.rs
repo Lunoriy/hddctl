@@ -191,6 +191,21 @@ fn notify(
     Ok(())
 }
 
+/// Read the watcher’s most recent assessment without sampling disks or posting alerts.
+pub fn cached(catalog: &Catalog, serial: &str) -> Result<String> {
+    let now = unix_now()?;
+    let samples = catalog.smart_history(serial, now.saturating_sub(HISTORY), now)?;
+    let assessment = assess(&samples);
+    let mut details = assessment.reasons;
+    if let Some(sample) = samples.last() {
+        if let Some(hours) = sample.power_on_hours {
+            details.push(format!("{hours} power-on hours"));
+        }
+        details.push(format!("{} min ago", (now - sample.at) / 60));
+    }
+    Ok(format!("{} · {}", assessment.state, details.join(", ")))
+}
+
 pub fn show(pool: &Pool, mut output: impl Write) -> Result<()> {
     let catalog = Catalog::open_write(&pool.catalog)?;
     let linux = Linux::default();

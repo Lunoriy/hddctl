@@ -111,6 +111,32 @@ fn save_journal(path: &Path, journal: &Journal) -> Result<()> {
     Ok(())
 }
 
+/// Summarize the journal without opening branch paths or starting a migration.
+pub fn status(mut output: impl Write) -> Result<()> {
+    let path = journal_path();
+    writeln!(output, "{}", path.display())?;
+    if !path.try_exists()? {
+        writeln!(output, "No migration journal.")?;
+        return Ok(());
+    }
+    let journal = read_journal(&path)?;
+    writeln!(output, "{} shows", journal.shows.len())?;
+    for show in journal.shows {
+        writeln!(
+            output,
+            "{}  {} → {}  [{}]",
+            show.show,
+            show.from.join(", "),
+            show.to,
+            show.state
+        )?;
+        if let Some(error) = show.error {
+            writeln!(output, "  {error}")?;
+        }
+    }
+    Ok(())
+}
+
 fn read_journal(path: &Path) -> Result<Journal> {
     let bytes = fs::read(path).with_context(|| format!("read {}", path.display()))?;
     let journal: Journal =

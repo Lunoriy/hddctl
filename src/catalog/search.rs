@@ -10,15 +10,15 @@ use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::path::PathBuf;
 
-struct Hit {
-    serial: String,
-    path: PathBuf,
-    size: u64,
-    group: Option<String>,
+pub struct Hit {
+    pub serial: String,
+    pub path: PathBuf,
+    pub size: u64,
+    pub group: Option<String>,
 }
 
 impl Catalog {
-    fn lookup(&self, text: &str) -> Result<Vec<Hit>> {
+    pub fn lookup(&self, text: &str) -> Result<Vec<Hit>> {
         let title = names::show_key(text);
         ensure!(!title.is_empty(), "provide search text");
         let version: u32 = self

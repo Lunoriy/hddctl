@@ -5,7 +5,7 @@ mod telemetry;
 mod views;
 pub use rescan::run as rescan;
 pub(crate) use safety::{Progress, VerificationFile};
-pub use search::{find, shelf_list};
+pub use search::{Hit, find, shelf_list};
 pub(crate) use telemetry::{IoInterval, PlaybackInterval, SmartAttribute, SmartSample};
 pub use views::ViewAvailability;
 pub(crate) use views::ViewSnapshot;

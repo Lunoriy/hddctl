@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=hddctl
+GenericName=Disk Pool Manager
+Comment=Monitor drives and audit your anime library
+Exec=hddctl-gui
+Icon=io.github.Lunoriy.hddctl
+Terminal=false
+Categories=System;Filesystem;
+Keywords=HDD;SMART;Anime;Storage;

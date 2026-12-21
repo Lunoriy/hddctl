@@ -4,6 +4,7 @@ pub mod audit;
 pub mod backup;
 mod branch_health;
 pub mod catalog;
+pub mod dashboard;
 pub mod devices;
 pub mod doctor;
 pub mod encryption;

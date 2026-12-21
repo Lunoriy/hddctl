@@ -485,6 +485,21 @@ fn set_enabled(
     Ok(())
 }
 
+/// Read-only inspection as used by doctor. May read disk signatures.
+pub fn status(pool: &Pool) -> Result<Vec<(String, String)>> {
+    let disks = Linux::default().serial_disks()?;
+    Ok(pool
+        .drives
+        .iter()
+        .map(|drive| {
+            (
+                drive.name.clone(),
+                describe(&pool.encryption, drive, &disks).0,
+            )
+        })
+        .collect())
+}
+
 pub(crate) fn describe(settings: &Settings, drive: &Drive, disks: &[Block]) -> (String, bool) {
     let (key, key_ok) = keys::status(&settings.key_file);
     let status = || -> Result<(&str, bool)> {

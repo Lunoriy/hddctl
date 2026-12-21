@@ -1,10 +1,8 @@
-use crate::activity::Watch;
-use crate::catalog::Catalog;
-use crate::devices::{Block as Device, Linux, Spin};
-use crate::fans::TemperatureCache;
-use crate::io_stats::{Bytes, HEAT_INTERVAL, Heat, HeatSampler};
-use crate::playback::unix_now;
-use crate::pool::{Pool, matching_disk, merge_mount, mounted_drive};
+use crate::dashboard::{
+    Activity, Bytes, DiskMonitor, DiskRow, HEAT_INTERVAL, Heat, HeatSampler, REFRESH,
+};
+use crate::devices::Spin;
+use crate::pool::Pool;
 use anyhow::Result;
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use ratatui::layout::{Constraint, Layout};
@@ -12,88 +10,12 @@ use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Paragraph, Row, Table, TableState, Wrap};
 use ratatui::{DefaultTerminal, Frame};
-use std::collections::{HashMap, VecDeque};
-use std::ffi::CString;
-use std::io;
-use std::mem::MaybeUninit;
-use std::os::unix::ffi::OsStrExt;
-use std::path::Path;
+use std::collections::VecDeque;
 use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
-const REFRESH: Duration = Duration::from_secs(2);
 const FRAME_INTERVAL: Duration = Duration::from_millis(200);
-
-#[derive(Debug)]
-struct DiskRow {
-    name: String,
-    serial: String,
-    spin: Spin,
-    temperature: Option<i64>,
-    free: Option<u128>,
-    cached: bool,
-    cold: bool,
-}
-
-fn poll_disks(
-    pool: &Pool,
-    linux: &Linux,
-    disks: &[Device],
-    free_cache: &mut HashMap<String, (u64, u128)>,
-    temperatures: &mut TemperatureCache,
-) -> Result<Vec<DiskRow>> {
-    let mounts = linux.mounts()?;
-    let cold = Catalog::cold_serials(&pool.catalog, pool.cold_shelf_days, unix_now()?)?;
-    let mut rows = Vec::with_capacity(pool.drives.len());
-    for drive in &pool.drives {
-        let disk = matching_disk(drive, disks)?;
-        let reading = temperatures.observe(&drive.serial, linux, disk);
-        let spin = reading.spin;
-        let mut free = None;
-        let mut cached = false;
-        let mounted = mounted_drive(drive, disks, &mounts);
-        let mount = mounted.as_ref().ok().and_then(|mount| *mount);
-        if spin == Spin::Active
-            && let Some(mount) = mount
-            && let Ok(bytes) = free_space(&drive.mount)
-        {
-            free_cache.insert(drive.serial.clone(), (mount.id, bytes));
-            free = Some(bytes);
-        }
-        if free.is_none()
-            && let Some(mount) = mount
-            && let Some((id, bytes)) = free_cache.get(&drive.serial)
-            && *id == mount.id
-        {
-            free = Some(*bytes);
-            cached = true;
-        }
-        rows.push(DiskRow {
-            name: drive.name.clone(),
-            serial: drive.serial.clone(),
-            spin,
-            temperature: reading.millidegrees,
-            free,
-            cached,
-            cold: disk.is_some() && matches!(mounted, Ok(None)) && cold.contains(&drive.serial),
-        });
-    }
-    Ok(rows)
-}
-
-fn free_space(path: &Path) -> io::Result<u128> {
-    let path = CString::new(path.as_os_str().as_bytes())?;
-    let mut stats = MaybeUninit::<libc::statvfs>::uninit();
-    // SAFETY: path is NUL-terminated and stats provides writable storage for statvfs.
-    let result = unsafe { libc::statvfs(path.as_ptr(), stats.as_mut_ptr()) };
-    if result != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: statvfs initializes the structure on success.
-    let stats = unsafe { stats.assume_init() };
-    Ok(u128::from(stats.f_bavail) * u128::from(stats.f_frsize))
-}
 
 pub fn run(pool: Pool) -> Result<()> {
     let mut terminal = ratatui::try_init()?;
@@ -109,14 +31,9 @@ fn dashboard(terminal: &mut DefaultTerminal, pool: Arc<Pool>) -> Result<()> {
     let (_stop, stopped) = mpsc::channel::<()>();
     let config = Arc::clone(&pool);
     thread::spawn(move || {
-        let linux = Linux::default();
-        let mut free_cache = HashMap::new();
-        let mut temperatures = TemperatureCache::new(&config);
+        let mut monitor = DiskMonitor::new(&config);
         loop {
-            let snapshot = linux.passive_disks().and_then(|disks| {
-                let rows = poll_disks(&config, &linux, &disks, &mut free_cache, &mut temperatures)?;
-                Ok((rows, disks))
-            });
+            let snapshot = monitor.poll(&config);
             if let Err(mpsc::TrySendError::Disconnected(_)) = snapshots.try_send(snapshot) {
                 break;
             }
@@ -197,76 +114,6 @@ fn dashboard(terminal: &mut DefaultTerminal, pool: Arc<Pool>) -> Result<()> {
             }
         }
     }
-}
-
-#[derive(Default)]
-struct Activity {
-    watch: Option<Watch>,
-    mount_id: Option<u64>,
-    last_check: Option<Instant>,
-    label: String,
-}
-
-impl Activity {
-    fn poll(&mut self, merged: &Path) {
-        let now = Instant::now();
-        if self
-            .last_check
-            .is_none_or(|last| now.duration_since(last) >= REFRESH)
-        {
-            self.last_check = Some(now);
-            let linux = Linux::default();
-            let mount_id = linux
-                .mounts()
-                .and_then(|mounts| Ok(merge_mount(merged, &mounts)?.map(|mount| mount.id)));
-            match mount_id {
-                Ok(Some(id)) if self.mount_id == Some(id) && self.watch.is_some() => {}
-                Ok(Some(id)) => {
-                    self.watch = match Watch::new(merged, false) {
-                        Ok(watch) => Some(watch),
-                        Err(error) => {
-                            self.label = format!("Read tracking unavailable: {error:#}");
-                            None
-                        }
-                    };
-                    self.mount_id = Some(id);
-                }
-                Ok(None) => {
-                    self.watch = None;
-                    self.mount_id = None;
-                    self.label = "Merged view is unmounted.".into();
-                }
-                Err(error) => {
-                    self.watch = None;
-                    self.mount_id = None;
-                    self.label = format!("Read tracking unavailable: {error:#}");
-                }
-            }
-        }
-        if let Some(watch) = &mut self.watch {
-            match watch.poll(|_| {}) {
-                Ok(path) => {
-                    self.label = path.map_or_else(|| "No recent reads.".into(), display_path)
-                }
-                Err(error) => {
-                    self.watch = None;
-                    self.label = format!("Read tracking unavailable: {error:#}");
-                }
-            }
-        }
-    }
-}
-
-fn display_path(path: &Path) -> String {
-    let mut display = String::new();
-    for character in path.to_string_lossy().chars() {
-        if character.is_control() {
-            display.extend(character.escape_default());
-        } else {
-            display.push(character);
-        }
-    }
-    display
 }
 
 fn heat_cells(
@@ -393,6 +240,7 @@ fn render(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dashboard::free_space;
     use ratatui::{Terminal, backend::TestBackend};
 
     fn contents(disks: &[DiskRow], current: &str, size: (u16, u16)) -> Result<String> {

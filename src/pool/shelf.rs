@@ -7,6 +7,36 @@ pub fn wake_show<'a>(
     catalog: &Catalog,
     show: &str,
 ) -> Result<(&'a Drive, bool)> {
+    wake_show_checked(pool, host, catalog, show, None)
+}
+
+/// Recompute the plan under the caller's apply lock and reject stale previews.
+pub fn wake_show_checked<'a>(
+    pool: &'a Pool,
+    host: &mut impl Host,
+    catalog: &Catalog,
+    show: &str,
+    preview: Option<(&str, &Plan)>,
+) -> Result<(&'a Drive, bool)> {
+    let (drive, plan, mounted) = plan_wake_show(pool, host, catalog, show)?;
+    if let Some((serial, expected)) = preview {
+        ensure!(
+            drive.serial == serial && &plan == expected,
+            "wake plan changed, preview again"
+        );
+    }
+    plan.apply(pool, host, &[])?;
+    catalog.set_shelved(&drive.serial, false)?;
+    Ok((drive, mounted))
+}
+
+/// Select the same available disk as wake_show, without applying its plan.
+pub fn plan_wake_show<'a>(
+    pool: &'a Pool,
+    host: &impl Host,
+    catalog: &Catalog,
+    show: &str,
+) -> Result<(&'a Drive, Plan, bool)> {
     let counts = catalog.show_disks(show)?;
     let disks = disks_for(pool, host)?;
     let mounts = host.mounts()?;
@@ -22,9 +52,8 @@ pub fn wake_show<'a>(
         }
     }
     let (drive, _) = best.with_context(|| format!("no available cataloged disk holds {show:?}"))?;
-    let mounted = wake_drive(pool, host, drive)?;
-    catalog.set_shelved(&drive.serial, false)?;
-    Ok((drive, mounted))
+    let (plan, mounted) = plan_wake(pool, host, drive)?;
+    Ok((drive, plan, mounted))
 }
 
 pub fn wake_drive(pool: &Pool, host: &mut impl Host, drive: &Drive) -> Result<bool> {

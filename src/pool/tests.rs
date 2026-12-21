@@ -324,3 +324,32 @@ fn leaves_a_cold_disk_unprobed_until_wake_then_shelves_it_manually() -> Result<(
     assert_eq!(host.merge.as_ref().unwrap().branches, "/mnt/anime/d1=RW");
     Ok(())
 }
+
+#[test]
+fn stale_wake_preview_never_applies_a_changed_plan() -> Result<()> {
+    let pool = config();
+    let root = tempfile::tempdir()?;
+    let files = root.path().join("shows");
+    fs::create_dir(&files)?;
+    fs::write(files.join("Frieren - 01.mkv"), "episode")?;
+    let mut db = crate::catalog::Catalog::open_write(&root.path().join("catalog"))?;
+    db.scan(&pool.drives[0], &files, || Ok(()))?;
+    let mut host = Fixture {
+        disks: vec![disk("SERIAL-1", "/dev/sda", "8:0")],
+        signatures: HashMap::from([("8:0".into(), vec!["ext4".into()])]),
+        ..Fixture::default()
+    };
+    let (drive, preview, _) = plan_wake_show(&pool, &host, &db, "Frieren")?;
+    assert!(host.ran.is_empty());
+    host.mounts.push(mount(1, "8:0", &drive.mount, "ext4"));
+    let result = wake_show_checked(
+        &pool,
+        &mut host,
+        &db,
+        "Frieren",
+        Some((&drive.serial, &preview)),
+    );
+    assert!(result.unwrap_err().to_string().contains("wake plan changed"));
+    assert!(host.ran.is_empty());
+    Ok(())
+}

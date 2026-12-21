@@ -1,4 +1,5 @@
 mod binge;
+pub use binge::cache_usage;
 pub(crate) mod habit;
 
 use crate::activity::{Notice, Watch};

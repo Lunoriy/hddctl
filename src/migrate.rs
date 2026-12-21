@@ -16,12 +16,13 @@ use std::process::ExitCode;
 use walkdir::WalkDir;
 
 mod apply;
+pub use apply::status;
 
 pub const DEFAULT_MINFREESPACE: u64 = 4 * 1024 * 1024 * 1024;
 pub const DEFAULT_CREATE_POLICY: &str = "epmfs";
 pub const DEFAULT_JOURNAL: &str = "/var/lib/hddctl/migrate-journal.json";
 
-#[derive(Args)]
+#[derive(Args, Default)]
 pub struct Options {
     /// Print the plan without changing anything (default).
     #[arg(long, conflicts_with_all = ["apply", "resume", "rollback"])]

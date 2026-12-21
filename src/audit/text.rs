@@ -3,6 +3,18 @@ use crate::report::range_text;
 use std::io::{self, Write};
 
 pub(super) fn write(report: &Audit, mut output: impl Write) -> io::Result<()> {
+    write_notices(report, &mut output)?;
+    if report.shows.is_empty() {
+        return writeln!(output, "No audit findings in the catalog.");
+    }
+    for show in &report.shows {
+        writeln!(output, "{}", show.show)?;
+        write_details(show, &mut output)?;
+    }
+    Ok(())
+}
+
+pub(super) fn write_notices(report: &Audit, mut output: impl Write) -> io::Result<()> {
     for (disk, notice) in &report.disks {
         if let Some(skipped) = notice.skipped {
             writeln!(output, "{disk} [{skipped}] (catalog metadata only)")?;
@@ -18,58 +30,56 @@ pub(super) fn write(report: &Audit, mut output: impl Write) -> io::Result<()> {
             )?;
         }
     }
-    if report.shows.is_empty() {
-        return writeln!(output, "No audit findings in the catalog.");
+    Ok(())
+}
+
+pub(super) fn write_details(show: &super::Show, mut output: impl Write) -> io::Result<()> {
+    if let Some(storage) = &show.storage {
+        let split = if storage.split {
+            " [spans multiple disks]"
+        } else {
+            ""
+        };
+        writeln!(output, "  Storage {} bytes{split}", storage.bytes)?;
+        for (disk, size) in &storage.disks {
+            writeln!(output, "    {disk}  {size} bytes")?;
+        }
     }
-    for show in &report.shows {
-        writeln!(output, "{}", show.show)?;
-        if let Some(storage) = &show.storage {
-            let split = if storage.split {
-                " [spans multiple disks]"
-            } else {
-                ""
-            };
-            writeln!(output, "  Storage {} bytes{split}", storage.bytes)?;
-            for (disk, size) in &storage.disks {
-                writeln!(output, "    {disk}  {size} bytes")?;
+    for gap in &show.missing {
+        writeln!(
+            output,
+            "  S{:02} missing {}",
+            gap.season,
+            range_text(&gap.ranges)
+        )?;
+    }
+    if !show.specials.is_empty() {
+        writeln!(output, "  Specials")?;
+        for special in &show.specials {
+            write!(output, "    S{:02} {}  ", special.season, special.kind)?;
+            write_file(&special.file, &mut output)?;
+        }
+    }
+    for episode in &show.episodes {
+        write!(output, "  S{:02}E{}", episode.season, episode.episode)?;
+        if episode.duplicate {
+            write!(output, " [duplicate]")?;
+            if !episode.files.iter().any(|file| file.preferred) {
+                write!(output, " [no usable copy found]")?;
             }
         }
-        for gap in &show.missing {
-            writeln!(
-                output,
-                "  S{:02} missing {}",
-                gap.season,
-                range_text(&gap.ranges)
-            )?;
+        if episode.upgrade_candidates {
+            write!(output, " [upgrade candidates]")?;
         }
-        if !show.specials.is_empty() {
-            writeln!(output, "  Specials")?;
-            for special in &show.specials {
-                write!(output, "    S{:02} {}  ", special.season, special.kind)?;
-                write_file(&special.file, &mut output)?;
-            }
-        }
-        for episode in &show.episodes {
-            write!(output, "  S{:02}E{}", episode.season, episode.episode)?;
-            if episode.duplicate {
-                write!(output, " [duplicate]")?;
-                if !episode.files.iter().any(|file| file.preferred) {
-                    write!(output, " [no usable copy found]")?;
-                }
-            }
-            if episode.upgrade_candidates {
-                write!(output, " [upgrade candidates]")?;
-            }
-            writeln!(output)?;
-            for file in &episode.files {
-                write!(output, "    ")?;
-                write_file(file, &mut output)?;
-            }
-        }
-        for file in &show.other_files {
-            write!(output, "  ")?;
+        writeln!(output)?;
+        for file in &episode.files {
+            write!(output, "    ")?;
             write_file(file, &mut output)?;
         }
+    }
+    for file in &show.other_files {
+        write!(output, "  ")?;
+        write_file(file, &mut output)?;
     }
     Ok(())
 }
@@ -106,10 +116,9 @@ fn write_file(file: &FileFinding, mut output: impl Write) -> io::Result<()> {
             )?,
             Problem::NoHeader { reason } => write!(output, " [no header: {reason}]")?,
             Problem::ZeroDuration => write!(output, " [header duration zero]")?,
-            Problem::ShortDuration { duration_ms } => write!(
-                output,
-                " [header duration {duration_ms} ms is too short]"
-            )?,
+            Problem::ShortDuration { duration_ms } => {
+                write!(output, " [header duration {duration_ms} ms is too short]")?
+            }
         }
     }
     writeln!(output)
