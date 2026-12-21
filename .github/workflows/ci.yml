@@ -52,10 +52,17 @@ jobs:
             cp -a /repo /home/builder/hddctl
             chown -R builder:builder /home/builder/hddctl
             cd /home/builder/hddctl/contrib/aur
-            su builder -c "makepkg -f --nodeps" || {
-              echo "makepkg failed: source download, checksum, or build failed; see output above"
-              exit 1
-            }
+            set +e
+            su builder -c "makepkg -f --nodeps" > /tmp/makepkg.log 2>&1
+            status=$?
+            cat /tmp/makepkg.log
+            if [ "$status" -ne 0 ]; then
+              echo "makepkg failed with exit code $status"
+              tail -n 30 /tmp/makepkg.log
+              while IFS= read -r line; do echo "::error title=makepkg::$line"; done < <(tail -n 10 /tmp/makepkg.log)
+              exit "$status"
+            fi
+            set -e
             pacman -U --noconfirm hddctl-*.pkg.tar.zst
             hddctl --version
           '
