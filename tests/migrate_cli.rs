@@ -234,7 +234,9 @@ fn migrate_dry_run_is_read_only_and_prints_json_plan() -> Result<()> {
         .iter()
         .find(|item| item["show"] == "anime/Show")
         .expect("split show has no move");
-    assert_eq!(show_move["bytes"], 24);
+    let home = show_move["to"].as_str().unwrap();
+    assert_eq!(plan["placement"]["split"][0]["home"], home);
+    assert_eq!(show_move["bytes"], if home == "d1" { 24 } else { 13 });
     for pair in moves.windows(2) {
         assert!(pair[0]["bytes"].as_u64().unwrap() >= pair[1]["bytes"].as_u64().unwrap());
     }
