@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.7.0 - 2026-12-21
+
+### AniList expected counts
+
+- Add `hddctl anilist sync [--apply]` to fetch expected episode counts from the AniList GraphQL API.
+- Dry-run by default. `--apply` writes the catalog, and manual `hddctl set-count` values always win.
+- Cache AniList responses in `<catalog>.anilist-cache.json`.
+- Advance the catalog schema to version 10 with a count source column.
+
 ## 0.6.0 - 2026-12-21
 
 ### Sonarr and qBittorrent compatibility
