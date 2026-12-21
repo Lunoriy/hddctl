@@ -10,7 +10,7 @@ include!("support/part9.rs");
 
 #[test]
 fn selftest_checks_fuse_transfer_and_views_and_cleans_up() -> Result<()> {
-    if !loop_ready(&["losetup", "mount", "umount", "lsblk", "blkid", "gzip", "resize2fs", "tune2fs"])
+    if !loop_ready(&["losetup", "mount", "umount", "lsblk", "blkid", "gzip", "resize2fs", "tune2fs", "timeout"])
         || !Path::new("/dev/fuse").exists()
         || fusermount().is_none()
         || !cfg!(feature = "fuse")
@@ -28,7 +28,19 @@ fn selftest_checks_fuse_transfer_and_views_and_cleans_up() -> Result<()> {
         ),
         (&["selftest", "views"][..], "views", &["4 symlinks resolve"][..]),
     ] {
-        let output = hddctl_command(&root).env("TMPDIR", &root).args(args).output()?;
+        let output = Command::new("timeout")
+            .args(["--kill-after=5s", "45s", env!("CARGO_BIN_EXE_hddctl")])
+            .current_dir(&root)
+            .env("TMPDIR", &root)
+            .args(args)
+            .output()?;
+        if !output.status.success() {
+            for mount in Linux::default().mounts()? {
+                if mount.target.starts_with(&root) {
+                    eprintln!("{label} left {} mounted at {}", mount.filesystem, mount.target.display());
+                }
+            }
+        }
         let stdout = String::from_utf8(success(output)?)?;
         let lines: Vec<_> = stdout.lines().collect();
         ensure!(lines.len() == 1 && lines[0].starts_with(label) && lines[0].ends_with(" ok"), "{stdout}");
