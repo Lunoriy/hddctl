@@ -7,8 +7,8 @@ use hddctl::pool::{self, LinuxHost, Pool, mounted_drive};
 use hddctl::selftest;
 use hddctl::tui;
 use hddctl::{
-    audit, catalog, doctor, fans, health, intake, integrity, report, scrub, systemd, union, verify,
-    views, wrapped,
+    audit, catalog, doctor, fans, health, intake, integrity, migrate, report, scrub, systemd,
+    union, verify, views, wrapped,
 };
 use std::ffi::OsString;
 use std::io::{self, Write};
@@ -79,6 +79,8 @@ enum Command {
     },
     /// Audit the anime library using the local catalog.
     Audit(audit::Options),
+    /// Plan the move from mergerfs to the built-in pool. Dry-run by default.
+    Migrate(migrate::Options),
     /// Set the expected episode count for a show and season.
     SetCount {
         show: String,
@@ -217,6 +219,15 @@ fn main() -> Result<ExitCode> {
         } else {
             ExitCode::SUCCESS
         });
+    }
+    if let Command::Migrate(options) = &cli.command {
+        if options.apply {
+            println!("not implemented yet");
+            return Ok(ExitCode::from(2));
+        }
+        let config = Pool::load(&cli.config)?;
+        migrate::run(&config, &cli.config, options, &mut io::stdout().lock())?;
+        return Ok(ExitCode::SUCCESS);
     }
     if let Command::Selftest(options) = &cli.command {
         return selftest::run(options, &cli.config, &mut io::stdout().lock());
@@ -407,6 +418,7 @@ fn main() -> Result<ExitCode> {
         Command::Fans { .. } => unreachable!("handled without loading the pool"),
         Command::Views { mount } => views::refresh(&config, mount)?,
         Command::Doctor => unreachable!("doctor is handled before loading the config"),
+        Command::Migrate(_) => unreachable!("migrate is handled before loading the config"),
         Command::Selftest(_) => unreachable!("selftest loads the config for the selected checks"),
         Command::Tui => tui::run(config)?,
     }

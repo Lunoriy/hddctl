@@ -32,6 +32,7 @@ For the built-in FUSE pool, set `[fuse]` keys `enabled`, `allocation`, `read_onl
 The defaults are `enabled = false`, `allocation = "most-free"`, `read_only = false`, and `hide_branches = true`.
 
 - `allocation = "show"` places each new `category/show` directory on the disk with the most available space. New files and subdirectories under that show use its disk. Loose files still use most-free placement. The mount logs each new pin and returns `ENOSPC` if the pinned disk is full.
+- `hddctl migrate --dry-run` plans the change from mergerfs to this built-in pool. It reads the current mergerfs mount options from `/proc/mounts` and uses `[fuse] allocation = "show"` as the target placement rule. The plan never edits `pool.toml`; it lists the write as a step with a rollback note.
 - `wake_on_open` defaults to `false`. When enabled, opening a file visible in the FUSE metadata cache wakes its disk as needed. Directory listings remain passive. `wake_timeout_seconds` must be positive and defaults to `30`. An open returns `EIO` if the disk fails to become ready in time.
 
 ## Drives

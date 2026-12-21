@@ -15,6 +15,7 @@
 | `scrub` | Check file hashes over the configured cycle with low I/O priority. `--once` runs one pass; `--status` prints the current state. |
 | `find TEXT` | Search titles, filenames, and release groups in the catalog. |
 | `audit` | Report anime library findings by show from the catalog. All checks run by default. Use any combination of `--missing`, `--duplicates`, `--broken`, `--upgrades`, and `--storage` to select checks. |
+| `migrate` | Print a dry-run plan to move a mergerfs pool to the built-in pool. `--branches PATH,PATH` overrides the branch list read from `/proc/mounts`; `--json` writes JSON. `--apply` is reserved and prints `not implemented yet` with exit code 2. |
 | `health` | Check SMART trends and send alerts to the configured ntfy topic. |
 | `wrapped` | Summarize a UTC year of reads, opens, binges, and unused shows. |
 | `views` | Build the symlink view tree (`--mount` serves it over FUSE). |
@@ -27,3 +28,9 @@ Also available: `scan`, `verify`, `dupes`, `gaps`, `set-count`, `crc check`, `sh
 `hddctl audit --json` includes disk notices and per-show findings. Each episode lists its paths once, with any duplicate, upgrade, or file problems attached. `--fixable` limits findings to deletion or rename candidates. Audit opens the catalog read-only and never opens a library file. Disks that Linux reports as suspended show `skipped, disk asleep`. Their cached names and sizes still count toward inventory and placement.
 
 `--missing` checks between the first and last observed whole episode in each season and lists OVA, SP, NC, season-zero and episode-zero specials separately. `--duplicates` uses the existing resolution, release version, and size ranking for its preferred copy, excluding empty, incomplete, and known mismatched copies. `--upgrades` lists usable 720p and 1080p alternatives and distinct named release groups without ranking them. `--broken` uses the scan's cached file sizes and MKV/MP4 header signatures and flags incomplete names such as `.part`, `.tmp`, and `[incomplete]`. `--storage` reports logical bytes per disk and flags shows spanning disks.
+
+## Migration plan
+
+`hddctl migrate --dry-run` changes nothing. It reads mergerfs branches and options (`category.create`, `minfreespace`) from `/proc/mounts`, or takes branches from `--branches`. It checks each branch's filesystem, size, free space, mount state, and config entry. It refuses when a branch is not in `pool.toml`, has zero free space, or holds a file path that another branch also holds.
+
+Under `allocation = "show"`, the plan groups each `category/show` as clean (one disk and its home), split across disks, or pinned to a different disk. Shows are assigned largest first to the awake disk with the most usable free space (free space minus `minfreespace`). Moves are sorted by bytes, and the plan refuses a move that would overfill a disk. Sleeping disks are skipped without probing; their file placement comes from the catalog index. The plan lists ordered steps with a rollback note for each step: unmount mergerfs, write `pool.toml`, move shows, start the built-in pool, verify, and remove the old mount unit.

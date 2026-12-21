@@ -95,3 +95,6 @@ fn selftest_checks_fuse_transfer_and_views_and_cleans_up() -> Result<()> {
 
 #[path = "support/audit.rs"]
 mod audit;
+
+#[path = "support/migrate.rs"]
+mod migrate;
