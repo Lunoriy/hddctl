@@ -1,7 +1,7 @@
 use super::Layout;
 use crate::catalog::Catalog;
 use crate::devices::Linux;
-use crate::pool::{Drive, LinuxHost, Pool};
+use crate::pool::{self, Drive, LinuxHost, Pool};
 use anyhow::{Context, Result, ensure};
 use fuser::{FileAttr, FileType, MountOption, Session};
 use std::collections::HashMap;
@@ -62,6 +62,7 @@ pub(super) struct PoolFs {
     pub(super) uid: u32,
     pub(super) gid: u32,
     linux: Linux,
+    encrypted_pool: Option<Arc<Pool>>,
     wake_timeout: Option<Duration>,
     spin_up: wake::SpinUp,
     pub(super) catalog: Catalog,
@@ -121,6 +122,7 @@ impl PoolFs {
             uid,
             gid,
             linux,
+            encrypted_pool: pool.encryption.enabled.then(|| Arc::new(pool.clone())),
             wake_timeout: pool
                 .fuse
                 .wake_on_open
@@ -178,6 +180,20 @@ fn prepare_mountpoint(path: &Path) -> Result<()> {
 
 pub(super) fn mount(pool: &Pool) -> Result<()> {
     let layout = Layout::from_pool(pool)?;
+    let lock = pool
+        .encryption
+        .enabled
+        .then(pool::lock_apply_wait)
+        .transpose()?;
+    if pool.encryption.enabled && !pool.fuse.wake_on_open {
+        let cold = Catalog::cold_serials(
+            &pool.catalog,
+            pool.cold_shelf_days,
+            crate::playback::unix_now()?,
+        )?;
+        let mut host = LinuxHost::default();
+        pool::plan(pool, &host, &cold)?.apply(pool, &mut host, &[])?;
+    }
     let filesystem = PoolFs::new(
         layout.clone(),
         pool,
@@ -201,6 +217,7 @@ pub(super) fn mount(pool: &Pool) -> Result<()> {
             pool.merged.display()
         )
     })?;
+    drop(lock);
     session.run().context("serve the FUSE pool")?;
     Ok(())
 }

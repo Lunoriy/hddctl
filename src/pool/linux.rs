@@ -52,6 +52,10 @@ impl Host for LinuxHost {
         }
     }
 
+    fn serial_disks(&self) -> Result<Vec<Block>> {
+        self.devices.serial_disks()
+    }
+
     fn mounts(&self) -> Result<Vec<Mount>> {
         self.devices.mounts()
     }
@@ -140,18 +144,23 @@ impl Host for LinuxHost {
 }
 
 pub fn lock_apply() -> Result<File> {
-    lock_file("/run/lock/hddctl.lock")
+    lock_file("/run/lock/hddctl.lock", false)
+}
+
+#[cfg(feature = "fuse")]
+pub(crate) fn lock_apply_wait() -> Result<File> {
+    lock_file("/run/lock/hddctl.lock", true)
 }
 
 pub(crate) fn lock_scrub() -> Result<File> {
-    lock_file("/run/lock/hddctl-scrub.lock")
+    lock_file("/run/lock/hddctl-scrub.lock", false)
 }
 
 pub fn lock_watch() -> Result<File> {
-    lock_file("/run/lock/hddctl-watch.lock")
+    lock_file("/run/lock/hddctl-watch.lock", false)
 }
 
-fn lock_file(path: &str) -> Result<File> {
+fn lock_file(path: &str, wait: bool) -> Result<File> {
     let path = match std::env::var_os("HDDCTL_LOCK_DIR") {
         Some(directory) => {
             PathBuf::from(directory).join(Path::new(path).file_name().context("lock file name")?)
@@ -174,18 +183,23 @@ fn lock_file(path: &str) -> Result<File> {
         metadata.is_file() && metadata.uid() == euid && metadata.mode() & 0o022 == 0,
         "unsafe apply lock file"
     );
-    lock.try_lock()
-        .with_context(|| format!("lock {}", path.display()))?;
+    if wait {
+        lock.lock()
+            .with_context(|| format!("lock {}", path.display()))?;
+    } else {
+        lock.try_lock()
+            .with_context(|| format!("lock {}", path.display()))?;
+    }
     Ok(lock)
 }
 
-fn verify_node(block: &Block) -> Result<()> {
+pub(crate) fn verify_node(block: &Block) -> Result<()> {
     let info =
         fs::metadata(&block.path).with_context(|| format!("inspect {}", block.path.display()))?;
     verify_metadata(block, &info)
 }
 
-fn verify_metadata(block: &Block, info: &fs::Metadata) -> Result<()> {
+pub(crate) fn verify_metadata(block: &Block, info: &fs::Metadata) -> Result<()> {
     let raw = info.rdev();
     let number = format!("{}:{}", libc::major(raw), libc::minor(raw));
     ensure!(

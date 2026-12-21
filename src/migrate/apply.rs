@@ -1,5 +1,5 @@
 use super::*;
-use crate::pool::LinuxHost;
+use crate::pool::{LinuxHost, matching_disk, mounted_drive};
 use serde::{Deserialize, Serialize};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -285,7 +285,17 @@ impl<W: Write> ApplyContext<'_, W> {
             }
         }
         let linux = Linux::default();
-        let disks = linux.passive_disks()?;
+        let disks = if self.pool.encryption.enabled {
+            linux.serial_disks()?
+        } else {
+            linux.passive_disks()?
+        };
+        let kernel_mounts = self
+            .pool
+            .encryption
+            .enabled
+            .then(|| linux.mounts())
+            .transpose()?;
         let host = LinuxHost::passive();
         for name in names {
             let drive = self
@@ -305,16 +315,32 @@ impl<W: Write> ApplyContext<'_, W> {
                         drive.mount.display()
                     )
                 })?;
-            let disk = disks
-                .iter()
-                .find(|disk| disk.path == mount.source)
-                .with_context(|| {
-                    format!(
-                        "cannot find block device {} for disk {}",
-                        mount.source.display(),
-                        drive.name
-                    )
-                })?;
+            let disk = if let Some(kernel_mounts) = &kernel_mounts {
+                mounted_drive(drive, &disks, kernel_mounts)?
+                    .with_context(|| format!("{} needs its LUKS2 mapper mounted", drive.name))?;
+                matching_disk(drive, &disks)?
+            } else {
+                let source = mount.source.canonicalize().ok();
+                disks.iter().find(|disk| {
+                    disk.descendants().any(|block| {
+                        block.path == mount.source
+                            || source.as_ref().is_some_and(|source| {
+                                block
+                                    .path
+                                    .canonicalize()
+                                    .as_ref()
+                                    .is_ok_and(|path| path == source)
+                            })
+                    })
+                })
+            }
+            .with_context(|| {
+                format!(
+                    "cannot find block device {} for disk {}",
+                    mount.source.display(),
+                    drive.name
+                )
+            })?;
             if linux.passive_spin(disk) == Spin::Standby {
                 host.spin_up(disk).with_context(|| {
                     format!(

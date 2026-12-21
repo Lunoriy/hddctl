@@ -1,4 +1,4 @@
-use super::support::{branch_available, io_error};
+use super::support::{branch_available, encrypted_branch_available, io_error};
 use super::{Files, OpenFile, PoolFs};
 use crate::catalog::{CatalogNode, NodeKind};
 use std::fs::{File, OpenOptions};
@@ -65,8 +65,15 @@ impl PoolFs {
         let drive = self.layout.branches[branch].clone();
         let linux = self.linux.clone();
         let was_mounted = self.branches[branch].was_mounted;
+        let encrypted = self
+            .encrypted_pool
+            .is_some()
+            .then(|| self.drives[branch].clone());
         let open = move || {
-            let available = || branch_available(&linux, &drive.root, was_mounted);
+            let available = || match &encrypted {
+                Some(drive) => encrypted_branch_available(&linux, drive),
+                None => branch_available(&linux, &drive.root, was_mounted),
+            };
             if !available() {
                 return Err(libc::EIO);
             }
@@ -92,9 +99,12 @@ impl PoolFs {
                 .name("hddctl-open".into())
                 .spawn(move || match wake.wait() {
                     Ok(()) => complete(open()),
-                    Err(message) => {
-                        eprintln!("hddctl pool: could not wake {name} for open: {message}");
-                        complete(Err(libc::EIO));
+                    Err(error) => {
+                        eprintln!(
+                            "hddctl pool: could not wake {name} for open: {}",
+                            error.message
+                        );
+                        complete(Err(error.errno));
                     }
                 })
             {

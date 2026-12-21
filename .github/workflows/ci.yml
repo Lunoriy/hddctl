@@ -37,9 +37,10 @@ jobs:
       - name: Install integration tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends e2fsprogs util-linux fuse3 hdparm gzip
+          sudo apt-get install -y --no-install-recommends e2fsprogs util-linux fuse3 hdparm gzip cryptsetup-bin
           sudo modprobe fuse || true
           sudo modprobe loop || true
+          sudo modprobe dm_crypt || true
           [ -e /dev/fuse ] || sudo mknod /dev/fuse c 10 229 || true
           [ -e /dev/loop-control ] || sudo mknod /dev/loop-control c 10 237 || true
           for i in 0 1 2 3 4 5 6 7; do [ -e "/dev/loop$i" ] || sudo mknod "/dev/loop$i" b 7 "$i" || true; done
@@ -48,7 +49,7 @@ jobs:
       - name: Build integration suite with FUSE
         run: cargo test --locked --features fuse --test integration --no-run
       - name: Run integration suite as root
-        timeout-minutes: 4
+        timeout-minutes: 5
         run: |
           binary=$(find "$CARGO_TARGET_DIR/debug/deps" -maxdepth 1 -type f -executable -name 'integration-*' | head -n 1)
           test -n "$binary"
@@ -56,9 +57,12 @@ jobs:
           selftest=selftest_checks_fuse_transfer_and_views_and_cleans_up
           sudo env HDDCTL_REQUIRE_INTEGRATION=1 timeout --kill-after=10s 75s "$binary" --nocapture --exact "$selftest" 2>&1 | tee integration.log
           selftest_status=${PIPESTATUS[0]}
-          sudo env HDDCTL_REQUIRE_INTEGRATION=1 timeout --kill-after=10s 75s "$binary" --nocapture --test-threads=1 --skip "$selftest" 2>&1 | tee -a integration.log
+          luks=encryption::luks2_pool_uses_real_cryptsetup_on_a_loop_device
+          sudo env HDDCTL_REQUIRE_INTEGRATION=1 timeout --kill-after=10s 75s "$binary" --nocapture --exact "$luks" 2>&1 | tee -a integration.log
+          luks_status=${PIPESTATUS[0]}
+          sudo env HDDCTL_REQUIRE_INTEGRATION=1 timeout --kill-after=10s 75s "$binary" --nocapture --test-threads=1 --skip "$selftest" --skip "$luks" 2>&1 | tee -a integration.log
           suite_status=${PIPESTATUS[0]}
-          status=$((selftest_status != 0 ? selftest_status : suite_status))
+          status=$((selftest_status != 0 ? selftest_status : luks_status != 0 ? luks_status : suite_status))
           if [ "$status" -ne 0 ]; then
             while IFS= read -r line || [ -n "$line" ]; do echo "::error title=integration::$line"; done < <(tail -n 40 integration.log)
           fi

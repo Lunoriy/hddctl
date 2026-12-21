@@ -112,6 +112,9 @@ impl PoolFs {
     }
 
     pub(super) fn branch_available(&self, branch: usize) -> bool {
+        if self.encrypted_pool.is_some() {
+            return encrypted_branch_available(&self.linux, &self.drives[branch]);
+        }
         branch_available(
             &self.linux,
             &self.layout.branches[branch].root,
@@ -120,6 +123,9 @@ impl PoolFs {
     }
 
     pub(super) fn free_bytes(&self, branch: usize) -> Option<u64> {
+        if self.encrypted_pool.is_some() && !self.branch_available(branch) {
+            return None;
+        }
         let root = &self.layout.branches[branch].root;
         let path = CString::new(root.as_os_str().as_bytes()).ok()?;
         // SAFETY: statvfs writes into the zeroed struct and path is a live C string.
@@ -344,6 +350,18 @@ impl PoolFs {
         let (_, _, node) = self.find_node(relative).ok()?;
         Some(Self::node_attr(&node, ino))
     }
+}
+
+pub(super) fn encrypted_branch_available(linux: &Linux, drive: &crate::pool::Drive) -> bool {
+    let available = || -> anyhow::Result<bool> {
+        let mounts = linux.mounts()?;
+        if !mounts.iter().any(|mount| mount.target == drive.mount) {
+            return Ok(false);
+        }
+        let disks = linux.serial_disks()?;
+        Ok(crate::pool::mounted_readable_drive(drive, &disks, &mounts)?.is_some())
+    };
+    available().unwrap_or(false)
 }
 
 pub(super) fn branch_available(linux: &Linux, root: &Path, was_mounted: bool) -> bool {

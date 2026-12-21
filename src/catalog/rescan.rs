@@ -1,19 +1,25 @@
 use super::Catalog;
 use crate::devices::{Block, Linux, Mount, Spin};
-use crate::pool::{LinuxHost, Pool, matching_disk};
+use crate::pool::{LinuxHost, Pool, matching_disk, mounted_readable_drive};
 use anyhow::{Context, Result, ensure};
 use std::io::Write;
 
 pub fn run(pool: &Pool, full: bool, mut output: impl Write) -> Result<()> {
     let linux = Linux::default();
     let mounts = linux.mounts().unwrap_or_default();
-    let disks = linux.passive_disks().unwrap_or_default();
+    let disks = if pool.encryption.enabled {
+        linux.serial_disks()?
+    } else {
+        linux.passive_disks().unwrap_or_default()
+    };
     let host = LinuxHost::passive();
     let mut catalog = Catalog::open_write(&pool.catalog)?;
     for drive in &pool.drives {
-        let mount = mounts
-            .iter()
-            .find(|mount| mount.target == drive.mount);
+        let mount = if drive.encrypted {
+            mounted_readable_drive(drive, &disks, &mounts)?
+        } else {
+            mounts.iter().find(|mount| mount.target == drive.mount)
+        };
         let disk = find_disk(drive, &disks, mount);
         let sleeping = disk
             .is_some_and(|disk| linux.passive_spin(disk) == Spin::Standby);
@@ -59,12 +65,8 @@ fn find_disk<'a>(
 ) -> Option<&'a Block> {
     if let Some(mount) = mount
         && let Some(disk) = disks.iter().find(|disk| {
-            disk.path == mount.source
-                || disk.number == mount.number
-                || disk
-                    .children
-                    .iter()
-                    .any(|child| child.path == mount.source || child.number == mount.number)
+            disk.descendants()
+                .any(|block| block.path == mount.source || block.number == mount.number)
         })
     {
         return Some(disk);

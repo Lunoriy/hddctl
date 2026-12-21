@@ -8,7 +8,7 @@ pub fn wake_show<'a>(
     show: &str,
 ) -> Result<(&'a Drive, bool)> {
     let counts = catalog.show_disks(show)?;
-    let disks = host.disks()?;
+    let disks = disks_for(pool, host)?;
     let mounts = host.mounts()?;
     let mut best = None;
     for drive in &pool.drives {
@@ -34,7 +34,7 @@ pub fn wake_drive(pool: &Pool, host: &mut impl Host, drive: &Drive) -> Result<bo
 }
 
 pub(crate) fn plan_wake(pool: &Pool, host: &impl Host, drive: &Drive) -> Result<(Plan, bool)> {
-    let disks = host.disks()?;
+    let disks = disks_for(pool, host)?;
     let mounts = host.mounts()?;
     let disk = matching_disk(drive, &disks)?.context("disk is missing")?;
     let actual = current_merge(pool, &mounts, host)?;
@@ -54,15 +54,20 @@ pub(crate) fn plan_wake(pool: &Pool, host: &impl Host, drive: &Drive) -> Result<
         Merge::desired(paths)
     };
     let mut actions = Vec::new();
+    let mut pending_unlocks = Vec::new();
     let mounted = match inspect_drive(drive, disk, &mounts, host)? {
         State::Mounted => false,
+        State::Locked => {
+            pending_unlocks.push(drive.serial.clone());
+            true
+        }
         State::NeedsMount(block) => {
-            actions.push(Action::Mount(block.clone(), drive.mount.clone()));
+            actions.push(Action::Mount(block, drive.mount.clone()));
             true
         }
         State::NeedsFormat(block) => {
             actions.push(Action::Format(block.clone()));
-            actions.push(Action::Mount(block.clone(), drive.mount.clone()));
+            actions.push(Action::Mount(block, drive.mount.clone()));
             true
         }
         State::Blocked(message) => bail!("{}: {message}", drive.name),
@@ -76,6 +81,8 @@ pub(crate) fn plan_wake(pool: &Pool, host: &impl Host, drive: &Drive) -> Result<
     }
     Ok((
         Plan {
+            scope: PlanScope::Drive(drive.name.clone()),
+            pending_unlocks,
             drives: Vec::new(),
             actual_merge: actual,
             desired_merge: desired,
@@ -88,7 +95,7 @@ pub(crate) fn plan_wake(pool: &Pool, host: &impl Host, drive: &Drive) -> Result<
 }
 
 pub fn shelve(pool: &Pool, host: &mut impl Host, drive: &Drive) -> Result<bool> {
-    let disks = host.disks()?;
+    let disks = disks_for(pool, host)?;
     let mounts = host.mounts()?;
     let expected = mounted_drive(drive, &disks, &mounts)?.map(|mount| mount.id);
     let actual = current_merge(pool, &mounts, host)?;
@@ -115,10 +122,10 @@ pub fn shelve(pool: &Pool, host: &mut impl Host, drive: &Drive) -> Result<bool> 
         host.run(action)?;
     }
     if let Some(action) = &unmount
-        && let Err(error) = unmount_checked(host, drive, expected, action)
+        && let Err(error) = unmount_checked(pool, host, drive, expected, action)
     {
         // Restore visibility if the disk is still mounted after a busy unmount.
-        if mounted_drive(drive, &host.disks()?, &host.mounts()?)?.is_some()
+        if mounted_drive(drive, &disks_for(pool, host)?, &host.mounts()?)?.is_some()
             && let Some(previous) = &actual
             && let Some(restore) =
                 merge_change(pool, &current_merge(pool, &host.mounts()?, host)?, previous)
@@ -142,12 +149,14 @@ fn current_merge(pool: &Pool, mounts: &[Mount], host: &impl Host) -> Result<Opti
 }
 
 fn unmount_checked(
+    pool: &Pool,
     host: &mut impl Host,
     drive: &Drive,
     expected: Option<u64>,
     action: &Action,
 ) -> Result<()> {
-    let actual = mounted_drive(drive, &host.disks()?, &host.mounts()?)?.map(|mount| mount.id);
+    let actual =
+        mounted_drive(drive, &disks_for(pool, host)?, &host.mounts()?)?.map(|mount| mount.id);
     ensure!(actual == expected, "mount changed for {}", drive.name);
     host.run(action)
 }

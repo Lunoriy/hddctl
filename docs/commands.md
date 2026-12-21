@@ -8,7 +8,8 @@
 | `apply` | Mount disks, update mergerfs, and set standby timers. Needs root. `--dry-run` prints the plan; `--prepare SERIAL` confirms formatting a new disk. |
 | `mount` | Mount the built-in FUSE pool. `--install-systemd [--config PATH]` writes and enables the systemd unit plus the nightly rescan timer when `[fuse] rescan_hour` is set; `--remove-systemd` disables and removes them. |
 | `catalog rescan [--full]` | Scan mounted branches into the catalog and print new, changed, and deleted files per disk. The default skips sleeping disks and keeps their catalog entries; `--full` wakes them first. |
-| `doctor` | Print a read-only checklist of configured disks, mergerfs, the pool mount, and config errors. |
+| `doctor` | Print a read-only checklist of configured disks, encryption, mergerfs, the pool mount, and config errors. Use sudo to inspect a root-only key file. |
+| `encryption setup\|on\|off\|unlock\|lock` | Manage LUKS2 on the configured pool disks. Requires root and defaults to a dry run. |
 | `selftest [--yes] [standby [DRIVE] \| smart [DRIVE] \| fuse \| views \| sampler \| sleep-hold]` | Exercise disk standby, SMART, the built-in pool, views, sampling, and sleep hold with one status line per check. Needs root for hardware, loop, and FUSE checks; other checks print `skip` and the command exits zero. `--yes` confirms standby transitions. |
 | `watch` | Follow reads on the merged view and run playback tasks. `--play PATH` plays a file through the binge cache; `--player PROGRAM` sets the player (default `mpv`). |
 | `lose DRIVE` | Report what a disk failure would lose and write a dated re-download list. |
@@ -23,6 +24,17 @@
 | `tui` | Open the dashboard. |
 
 Also available: `scan`, `verify`, `dupes`, `gaps`, `set-count`, `crc check`, `shelf list`, `wake SHOW`, `shelve DRIVE`, `fans`, `temp`, `temp --hottest`.
+
+## Pool encryption
+
+Install the `cryptsetup` package. Run each command with `sudo` and add `--yes` to apply it.
+
+- `encryption setup` puts a LUKS2 header on each configured data disk and generates the key file if needed. It verifies existing LUKS2 disks with the current key before formatting any new disks. The write checks signature-free disks for raw data, which can take time on a large disk.
+- `encryption on` checks the key and connected LUKS2 disks, then sets `encryption.enabled = true`. Run `apply` to unlock and mount them. For a newly formatted mapper, set `prepare = true` on that drive and use `apply --prepare SERIAL` once to create ext4.
+- `encryption off` closes mappings and sets `encryption.enabled = false`. The data stays encrypted.
+- `encryption unlock` and `encryption lock` open or close the mappings immediately. Unmount the FUSE pool and its disk mounts before locking or turning encryption off.
+
+Move existing data off a disk before setup. To erase a disk, use `setup --yes --force --wipe --confirm-serial SERIAL` and type each affected serial exactly. This erases existing signatures for reformatting. System disks and in-use disks are refused.
 
 ## Catalog-first FUSE pool
 

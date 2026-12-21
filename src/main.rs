@@ -7,8 +7,8 @@ use hddctl::pool::{self, LinuxHost, Pool, mounted_drive};
 use hddctl::selftest;
 use hddctl::tui;
 use hddctl::{
-    audit, catalog, doctor, fans, health, intake, integrity, migrate, report, scrub, systemd,
-    union, verify, views, wrapped,
+    audit, catalog, doctor, encryption, fans, health, intake, integrity, migrate, report, scrub,
+    systemd, union, verify, views, wrapped,
 };
 use std::ffi::OsString;
 use std::io::{self, Write};
@@ -54,6 +54,8 @@ enum Command {
     },
     /// Check the machine and print a read-only checklist of disks, mounts, and config.
     Doctor,
+    /// Manage LUKS2 encryption for configured pool disks.
+    Encryption(encryption::Options),
     /// Exercise disk standby, SMART, the built-in pool, and I/O sampling.
     Selftest(selftest::Options),
     /// Update the catalog from a configured drive's mount.
@@ -234,6 +236,10 @@ fn main() -> Result<ExitCode> {
             ExitCode::SUCCESS
         });
     }
+    if let Command::Encryption(options) = cli.command {
+        encryption::run(&cli.config, options, io::stdout().lock())?;
+        return Ok(ExitCode::SUCCESS);
+    }
     if let Command::Migrate(options) = &cli.command {
         let config = Pool::load(&cli.config)?;
         return migrate::run(&config, &cli.config, options, &mut io::stdout().lock());
@@ -259,6 +265,7 @@ fn main() -> Result<ExitCode> {
         }
         Command::Apply { prepare, .. } => {
             let _lock = pool::lock_apply()?;
+            let config = Pool::load(&cli.config)?;
             let mut host = LinuxHost::default();
             let plan = pool::plan(&config, &host, &cold_serials(&config)?)?;
             print!("{plan}");
@@ -386,6 +393,7 @@ fn main() -> Result<ExitCode> {
         },
         Command::Wake { show } => {
             let _lock = pool::lock_apply()?;
+            let config = Pool::load(&cli.config)?;
             let catalog = Catalog::open_write(&config.catalog)?;
             let (drive, mounted) =
                 pool::wake_show(&config, &mut LinuxHost::default(), &catalog, &show)?;
@@ -403,6 +411,7 @@ fn main() -> Result<ExitCode> {
         }
         Command::Shelve { drive } => {
             let _lock = pool::lock_apply()?;
+            let config = Pool::load(&cli.config)?;
             let drive = config.drive(&drive)?;
             let catalog = Catalog::open_write(&config.catalog)?;
             pool::shelve(&config, &mut LinuxHost::default(), drive)?;
@@ -431,6 +440,7 @@ fn main() -> Result<ExitCode> {
         }
         Command::Fans { .. } => unreachable!("handled without loading the pool"),
         Command::Views { mount } => views::refresh(&config, mount)?,
+        Command::Encryption(_) => unreachable!("handled before loading the pool"),
         Command::Doctor => unreachable!("doctor is handled before loading the config"),
         Command::Migrate(_) => unreachable!("migrate is handled before loading the config"),
         Command::Selftest(_) => unreachable!("selftest loads the config for the selected checks"),
