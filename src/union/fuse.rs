@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -192,13 +193,72 @@ fn prepare_mountpoint(path: &Path) -> Result<()> {
     Ok(())
 }
 
+fn is_pool_mount(mount: &crate::devices::Mount) -> bool {
+    mount.filesystem == "fuse.hddctl-pool"
+        || (mount.filesystem == "fuse" && mount.source == Path::new("hddctl-pool"))
+}
+
+fn clear_stale_pool_mount(path: &Path) -> Result<()> {
+    let Ok(mounts) = Linux::default().mounts() else {
+        return Ok(());
+    };
+    if !mounts
+        .iter()
+        .any(|mount| mount.target == path && is_pool_mount(mount))
+    {
+        return Ok(());
+    }
+    let stale = match fs::read_dir(path) {
+        Ok(_) => false,
+        Err(error) => matches!(
+            error.raw_os_error(),
+            Some(libc::ENOTCONN) | Some(libc::EIO)
+        ),
+    };
+    if !stale {
+        return Ok(());
+    }
+    eprintln!("hddctl pool: clearing stale mount at {}", path.display());
+    let mut errors = Vec::new();
+    let attempts: &[(&str, &[&str])] = &[
+        ("fusermount3", &["-u"]),
+        ("fusermount", &["-u"]),
+        ("umount", &["-l"]),
+        ("fusermount3", &["-u", "-z"]),
+        ("fusermount", &["-u", "-z"]),
+    ];
+    for (program, arguments) in attempts {
+        match Command::new(program).args(*arguments).arg(path).status() {
+            Ok(status) if status.success() => {
+                let cleared = Linux::default().mounts().is_ok_and(|mounts| {
+                    mounts.iter().all(|mount| mount.target != path)
+                });
+                if cleared {
+                    return Ok(());
+                }
+                errors.push(format!(
+                    "{program} {} reported success but the mount remains",
+                    arguments.join(" ")
+                ));
+            }
+            Ok(status) => errors.push(format!(
+                "{program} {} exited {status}",
+                arguments.join(" ")
+            )),
+            Err(error) => errors.push(format!("{program}: {error}")),
+        }
+    }
+    anyhow::bail!(
+        "could not clear stale pool mount at {}: {}",
+        path.display(),
+        errors.join("; ")
+    );
+}
+
 pub(super) fn mount(pool: &Pool) -> Result<()> {
     let layout = Layout::from_pool(pool)?;
-    let lock = pool
-        .encryption
-        .enabled
-        .then(pool::lock_apply_wait)
-        .transpose()?;
+    let lock = pool::lock_apply_wait()?;
+    clear_stale_pool_mount(&pool.merged)?;
     if pool.encryption.enabled && !pool.fuse.wake_on_open {
         let cold = Catalog::cold_serials(
             &pool.catalog,

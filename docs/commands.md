@@ -34,6 +34,14 @@ Each data disk carries a backup at `<mount>/.hddctl/catalog.snapshot` and `<moun
 
 `hddctl doctor` reports missing, old, or unreadable snapshots on mounted awake data disks. Sleeping, locked, and unmounted disks are skipped.
 
+## Crash safety
+
+After `kill -9` or power loss, a file being written through the pool can be partial at its target path; bytes already written stay readable, and hddctl cannot roll back streaming file data. A crash can also leave an orphan file or directory on the branch that the catalog does not know about.
+
+On mount, hddctl clears a stale pool mount from a dead daemon, ignores a stale lock file (the advisory lock is released when the process dies), and rescans awake branches. The rescan reconciles catalog rows with the branch, adds orphans, removes rows for missing files, and refreshes the disk snapshot. `hddctl catalog rescan` does the same on demand; the nightly rescan timer runs it for mounted disks. Uncommitted SQLite catalog transactions roll back through the rollback journal, so the catalog opens with `PRAGMA integrity_check` returning `ok`.
+
+Catalog snapshots and `pool.toml` backups are written to temporary files and renamed into place, so a crash keeps the previous complete backup. `hddctl doctor` reports a snapshot that is missing, old, or unreadable.
+
 ## Pool encryption
 
 Install the `cryptsetup` package. Run each command with `sudo` and add `--yes` to apply it.
