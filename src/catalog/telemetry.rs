@@ -40,6 +40,26 @@ pub(crate) struct PlaybackInterval {
 }
 
 impl Catalog {
+    pub(crate) fn save_temperature(&self, serial: &str, millidegrees: i64) -> Result<()> {
+        self.0.execute(
+            "INSERT INTO temperatures VALUES (?1,?2)
+             ON CONFLICT(serial) DO UPDATE SET millidegrees=excluded.millidegrees
+             WHERE millidegrees != excluded.millidegrees",
+            params![serial, millidegrees],
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn cached_temperature(&self, serial: &str) -> Result<Option<i64>> {
+        Ok(self.0.query_row(
+            "SELECT COALESCE((SELECT millidegrees FROM temperatures WHERE serial=?1),
+             (SELECT temperature * 1000 FROM smart_samples
+              WHERE serial=?1 AND temperature IS NOT NULL ORDER BY sampled_at DESC LIMIT 1))",
+            [serial],
+            |row| row.get(0),
+        )?)
+    }
+
     pub(crate) fn save_smart(&self, serial: &str, sample: &SmartSample) -> Result<()> {
         let tx = self.0.unchecked_transaction()?;
         if tx.execute(
@@ -71,6 +91,11 @@ impl Catalog {
         from: i64,
         to: i64,
     ) -> Result<Vec<SmartSample>> {
+        let from = self.0.query_row(
+            "SELECT MIN(?2, COALESCE(MAX(sampled_at), ?2)) FROM smart_samples WHERE serial=?1 AND sampled_at<=?3",
+            params![serial, from, to],
+            |row| row.get::<_, i64>(0),
+        )?;
         let tx = self.0.unchecked_transaction()?;
         let mut rows: BTreeMap<i64, SmartSample> = {
             let mut stmt = tx.prepare(

@@ -1,21 +1,51 @@
+fn passive_disk_inventory(
+    root: &Path,
+    bin: &Path,
+    node: &str,
+    number: &str,
+    serial: &str,
+) -> Result<()> {
+    let udev = root.join("udev");
+    fs::create_dir(&udev)?;
+    fs::write(
+        udev.join(format!("b{number}")),
+        format!("E:ID_SERIAL_SHORT={serial}\n"),
+    )?;
+    fs::write(
+        root.join("lsblk.json"),
+        lsblk_json(&[json!({"path": node, "type": "disk", "maj:min": number, "ro": false})])?,
+    )?;
+    write_script(
+        &bin.join("lsblk"),
+        r#"
+case "$*" in
+    *SERIAL*|*UUID*|*LABEL*) exit 70 ;;
+esac
+cat "$FIXTURE_LSBLK"
+"#,
+    )
+}
+
 #[test]
-fn fake_sysfs_sleeping_disk_stays_asleep_without_smartctl() -> Result<()> {
+fn fake_sysfs_sleeping_disk_uses_cached_temperature_and_smart_without_probing() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let root = temp.path();
     let sysfs = root.join("sys");
     fake_sysfs_disk(&sysfs, "sda", "8:0", "suspended")?;
     let bin = root.join("bin");
     fs::create_dir(&bin)?;
-    let fixture = root.join("lsblk.json");
-    fs::write(
-        &fixture,
-        lsblk_json(&[disk_json("SLEEP-1", "/dev/sda", "8:0", None, None)])?,
-    )?;
-    write_script(&bin.join("lsblk"), "cat \"$FIXTURE_LSBLK\"")?;
+    passive_disk_inventory(root, &bin, "/dev/sda", "8:0", "SLEEP-1")?;
     let log = root.join("hdparm.log");
+    let power = root.join("power-state");
+    fs::write(&power, "active/idle")?;
     write_script(
         &bin.join("hdparm"),
-        &format!("printf '%s\\n' \"$*\" >> '{}'\nexit 1", log.display()),
+        &format!(
+            r#"printf '%s\n' "$*" >> '{}'
+printf ' drive state is: %s\n' "$(cat '{}')""#,
+            log.display(),
+            power.display(),
+        ),
     )?;
     let marker = root.join("smartctl-called");
     write_script(
@@ -33,21 +63,49 @@ fn fake_sysfs_sleeping_disk_stays_asleep_without_smartctl() -> Result<()> {
             &[("d1", "SLEEP-1", &root.join("mnt"), None, None)],
         ),
     )?;
-    let output = hddctl_command(root)
-        .args(["--config", config.to_str().unwrap(), "health"])
-        .env("PATH", fake_path(&bin)?)
-        .env("FIXTURE_LSBLK", &fixture)
-        .env("SMART_JSON", &smart)
-        .env("HDDCTL_SYSFS", &sysfs)
-        .output()?;
-    let stdout = String::from_utf8(success(output)?)?;
-    ensure!(stdout.contains("standby"), "unexpected health output: {stdout}");
+    let sensor = sysfs.join("dev/block/8:0/device/hwmon/hwmon0");
+    fs::create_dir_all(&sensor)?;
+    fs::write(sensor.join("name"), "drivetemp\n")?;
+    fs::write(sensor.join("temp1_input"), "37000")?;
+    let run = |command: &str| {
+        hddctl_command(root)
+            .args(["--config", config.to_str().unwrap(), command])
+            .env("PATH", fake_path(&bin)?)
+            .env("FIXTURE_LSBLK", root.join("lsblk.json"))
+            .env("SMART_JSON", &smart)
+            .env("HDDCTL_SYSFS", &sysfs)
+            .env("HDDCTL_UDEV_DATA", root.join("udev"))
+            .output()
+            .map_err(anyhow::Error::from)
+    };
+    let active = run("health")?;
     ensure!(
-        !marker.exists(),
-        "smartctl was called for a sleeping disk"
+        String::from_utf8_lossy(&active.stdout).contains("[sampled]"),
+        "{}",
+        output_text(&active)
+    );
+    ensure!(marker.exists(), "SMART fixture was not read while active");
+    fs::remove_file(&marker)?;
+    ensure!(String::from_utf8(success(run("temp")?)?)?.contains("37000"));
+
+    fs::write(&power, "sleeping")?;
+    fs::write(sensor.join("temp1_input"), "62000")?;
+    let health = String::from_utf8(success(run("health")?)?)?;
+    ensure!(
+        health.contains("sleeping, cached SMART"),
+        "unexpected health output: {health}"
+    );
+    ensure!(!marker.exists(), "smartctl was called for a sleeping disk");
+    let temp = String::from_utf8(success(run("temp")?)?)?;
+    ensure!(
+        temp.contains("37000 m°C [sleeping]"),
+        "unexpected temperature: {temp}"
     );
     let calls = fs::read_to_string(&log)?;
-    ensure!(calls.contains("-C /dev/sda"), "hdparm state read was skipped: {calls}");
+    ensure!(
+        calls == "-C /dev/sda\n".repeat(4),
+        "unexpected hdparm calls: {calls}"
+    );
     Ok(())
 }
 
@@ -59,12 +117,7 @@ fn fake_sysfs_failing_disk_reports_act() -> Result<()> {
     fake_sysfs_disk(&sysfs, "sdb", "8:16", "active")?;
     let bin = root.join("bin");
     fs::create_dir(&bin)?;
-    let fixture = root.join("lsblk.json");
-    fs::write(
-        &fixture,
-        lsblk_json(&[disk_json("FAIL-1", "/dev/sdb", "8:16", None, None)])?,
-    )?;
-    write_script(&bin.join("lsblk"), "cat \"$FIXTURE_LSBLK\"")?;
+    passive_disk_inventory(root, &bin, "/dev/sdb", "8:16", "FAIL-1")?;
     write_script(
         &bin.join("hdparm"),
         "if [ \"$1\" = '-C' ]; then printf ' drive state is: active/idle\\n'; fi\nexit 0",
@@ -103,9 +156,10 @@ fn fake_sysfs_failing_disk_reports_act() -> Result<()> {
     let output = hddctl_command(root)
         .args(["--config", config.to_str().unwrap(), "health"])
         .env("PATH", fake_path(&bin)?)
-        .env("FIXTURE_LSBLK", &fixture)
+        .env("FIXTURE_LSBLK", root.join("lsblk.json"))
         .env("SMART_JSON", &smart)
         .env("HDDCTL_SYSFS", &sysfs)
+        .env("HDDCTL_UDEV_DATA", root.join("udev"))
         .output()?;
     let stdout = String::from_utf8(success(output)?)?;
     ensure!(stdout.contains("act"), "health did not report act: {stdout}");
