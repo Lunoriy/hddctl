@@ -301,6 +301,8 @@ fn assign_drive(pool: &Pool, serial: &str) -> Drive {
         name,
         mount,
         serial: serial.into(),
+        uuid: None,
+        label: None,
         prepare: false,
         idle_timeout: super::pool::default_timeout(),
     }

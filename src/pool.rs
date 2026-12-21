@@ -50,6 +50,10 @@ pub struct Pool {
 pub struct Drive {
     pub name: String,
     pub serial: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uuid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
     pub mount: PathBuf,
     #[serde(default)]
     pub prepare: bool,
@@ -105,6 +109,8 @@ impl Pool {
         self.scrub.validate()?;
         let mut names = HashSet::new();
         let mut serials = HashSet::new();
+        let mut uuids = HashSet::new();
+        let mut labels = HashSet::new();
         let mut paths = vec![self.merged.as_path()];
         validate_mount(&self.merged)?;
         for drive in &self.drives {
@@ -126,6 +132,26 @@ impl Pool {
                 "invalid or duplicate serial for {}",
                 drive.name
             );
+            if let Some(uuid) = &drive.uuid {
+                ensure!(
+                    !uuid.is_empty()
+                        && uuid.trim() == uuid
+                        && !uuid.chars().any(char::is_control)
+                        && uuids.insert(uuid),
+                    "invalid or duplicate uuid for {}",
+                    drive.name
+                );
+            }
+            if let Some(label) = &drive.label {
+                ensure!(
+                    !label.is_empty()
+                        && label.trim() == label
+                        && !label.chars().any(char::is_control)
+                        && labels.insert(label),
+                    "invalid or duplicate label for {}",
+                    drive.name
+                );
+            }
             ensure!(
                 drive.idle_timeout != 254,
                 "invalid hdparm -S code 254 for {}",
@@ -331,15 +357,36 @@ pub fn plan(pool: &Pool, host: &impl Host, cold: &HashSet<String>) -> Result<Pla
     })
 }
 
+fn filesystem_value(disk: &Block, value: &str, read: fn(&Block) -> Option<&str>) -> bool {
+    read(disk) == Some(value) || disk.children.iter().any(|child| read(child) == Some(value))
+}
+
+fn disk_matches(drive: &Drive, disk: &Block) -> bool {
+    if drive.uuid.is_none() && drive.label.is_none() {
+        return disk.serial.as_deref() == Some(drive.serial.as_str());
+    }
+    drive
+        .uuid
+        .as_deref()
+        .is_none_or(|uuid| filesystem_value(disk, uuid, |disk| disk.uuid.as_deref()))
+        && drive
+            .label
+            .as_deref()
+            .is_none_or(|label| filesystem_value(disk, label, |disk| disk.label.as_deref()))
+}
+
 pub fn matching_disk<'a>(drive: &Drive, disks: &'a [Block]) -> Result<Option<&'a Block>> {
-    let mut matches = disks
-        .iter()
-        .filter(|disk| disk.serial.as_deref() == Some(&drive.serial));
+    let mut matches = disks.iter().filter(|disk| disk_matches(drive, disk));
     let first = matches.next();
+    let identity = match (&drive.uuid, &drive.label) {
+        (Some(uuid), Some(label)) => format!("uuid {uuid:?} and label {label:?}"),
+        (Some(uuid), None) => format!("uuid {uuid:?}"),
+        (None, Some(label)) => format!("label {label:?}"),
+        (None, None) => format!("serial {:?}", drive.serial),
+    };
     ensure!(
         matches.next().is_none(),
-        "serial {:?} matches multiple disks",
-        drive.serial
+        "{identity} matches multiple disks"
     );
     Ok(first)
 }
@@ -554,9 +601,16 @@ impl Plan {
                     let drive = if let Action::Mount(_, target) = action {
                         pool.drives.iter().find(|drive| drive.mount == *target)
                     } else {
-                        pool.drives
-                            .iter()
-                            .find(|drive| expected.serial.as_ref() == Some(&drive.serial))
+                        let mut matches = pool.drives.iter().filter(|drive| {
+                            matching_disk(drive, std::slice::from_ref(expected))
+                                .is_ok_and(|found| found.is_some())
+                        });
+                        let first = matches.next();
+                        ensure!(
+                            matches.next().is_none(),
+                            "planned disk matches multiple configured drives"
+                        );
+                        first
                     }
                     .context("planned disk is no longer configured")?;
                     let disks = host.disks()?;
