@@ -95,6 +95,7 @@ pub(crate) fn plan_wake(pool: &Pool, host: &impl Host, drive: &Drive) -> Result<
 }
 
 pub fn shelve(pool: &Pool, host: &mut impl Host, drive: &Drive) -> Result<bool> {
+    crate::backup::refresh_quiet(pool, drive);
     let disks = disks_for(pool, host)?;
     let mounts = host.mounts()?;
     let expected = mounted_drive(drive, &disks, &mounts)?.map(|mount| mount.id);

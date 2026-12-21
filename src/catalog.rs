@@ -731,10 +731,18 @@ impl Catalog {
         ensure!(root.is_dir(), "{} is not a directory", root.display());
         let root_fd = File::open(root)?;
         let mut scanned = Vec::new();
-        for entry in WalkDir::new(root)
+        let walk = WalkDir::new(root)
             .follow_links(false)
             .same_file_system(true)
-        {
+            .into_iter()
+            .filter_entry(|entry| {
+                entry.path() == root
+                    || entry
+                        .path()
+                        .strip_prefix(root)
+                        .is_ok_and(|path| path != Path::new(crate::backup::BACKUP_DIR))
+            });
+        for entry in walk {
             let entry = entry?;
             if entry.path() == root {
                 continue;

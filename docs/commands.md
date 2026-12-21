@@ -8,7 +8,8 @@
 | `apply` | Mount disks, update mergerfs, and set standby timers. Needs root. `--dry-run` prints the plan; `--prepare SERIAL` confirms formatting a new disk. |
 | `mount` | Mount the built-in FUSE pool. `--install-systemd [--config PATH]` writes and enables the systemd unit plus the nightly rescan timer when `[fuse] rescan_hour` is set; `--remove-systemd` disables and removes them. |
 | `catalog rescan [--full]` | Scan mounted branches into the catalog and print new, changed, and deleted files per disk. The default skips sleeping disks and keeps their catalog entries; `--full` wakes them first. |
-| `doctor` | Print a read-only checklist of configured disks, encryption, mergerfs, the pool mount, and config errors. Use sudo to inspect a root-only key file. |
+| `doctor` | Print a read-only checklist of configured disks, encryption, mergerfs, the pool mount, config errors, and data-disk catalog snapshots. Use sudo to inspect a root-only key file. |
+| `recover --from PATH` | Restore `pool.toml` and the catalog from a disk snapshot. Dry-run by default; `--yes` writes missing files, and `--force` overwrites existing ones. |
 | `encryption setup\|on\|off\|unlock\|lock` | Manage LUKS2 on the configured pool disks. Requires root and defaults to a dry run. |
 | `selftest [--yes] [standby [DRIVE] \| smart [DRIVE] \| fuse \| views \| sampler \| sleep-hold]` | Exercise disk standby, SMART, the built-in pool, views, sampling, and sleep hold with one status line per check. Needs root for hardware, loop, and FUSE checks; other checks print `skip` and the command exits zero. `--yes` confirms standby transitions. |
 | `watch` | Follow reads on the merged view and run playback tasks. `--play PATH` plays a file through the binge cache; `--player PROGRAM` sets the player (default `mpv`). |
@@ -24,6 +25,14 @@
 | `tui` | Open the dashboard. |
 
 Also available: `scan`, `verify`, `dupes`, `gaps`, `set-count`, `crc check`, `shelf list`, `wake SHOW`, `shelve DRIVE`, `fans`, `temp`, `temp --hottest`.
+
+## Catalog backup and recovery
+
+Each data disk carries a backup at `<mount>/.hddctl/catalog.snapshot` and `<mount>/.hddctl/pool.toml`. The snapshot is a SQLite copy of the catalog with a format version, plus the `pool.toml` bytes needed to rebuild the local config. `hddctl recover --from <mount-or-.hddctl>` reads one disk's backup and shows what it would restore. It accepts a mounted disk root or the `.hddctl` directory.
+
+`recover` is a dry run by default. Add `sudo` when the target config or catalog is root-owned, and `--yes` to write. Existing config or catalog files are refused unless you also pass `--force`. A missing or corrupted snapshot is refused with an error.
+
+`hddctl doctor` reports missing, old, or unreadable snapshots on mounted awake data disks. Sleeping, locked, and unmounted disks are skipped.
 
 ## Pool encryption
 
