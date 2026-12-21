@@ -607,7 +607,7 @@ fn migrate_apply_moves_show_to_home_and_removes_source() -> Result<()> {
         &second,
     )?;
     write_tree_file(
-        &fixture.branches[0],
+        &fixture.branches[1],
         "anime/Clean/Clean - 01.mkv",
         b"clean",
     )?;
@@ -653,7 +653,7 @@ fn migrate_apply_moves_show_to_home_and_removes_source() -> Result<()> {
     assert!(!fixture.branches[1].join("anime/Shared/Shared - 02.mkv").exists());
     assert!(!fixture.branches[1].join("anime/Shared").exists());
     assert_eq!(
-        fs::read(fixture.branches[0].join("anime/Clean/Clean - 01.mkv"))?,
+        fs::read(fixture.branches[1].join("anime/Clean/Clean - 01.mkv"))?,
         b"clean"
     );
 
