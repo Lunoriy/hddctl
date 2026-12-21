@@ -1,5 +1,6 @@
 #![allow(clippy::too_many_arguments)]
 use super::io::access_modes;
+use super::passthrough::finish_open;
 use super::support::*;
 use super::{OpenFile, PoolFs, TTL};
 use crate::catalog::{
@@ -97,6 +98,8 @@ fn refresh_header(
     let header_json = record.to_json();
     let studio = studio_at(branch_path);
     let result = catalog.with_transaction(|tx| -> anyhow::Result<()> {
+        let node = CatalogNode::from_metadata(relative, &metadata, None);
+        node_upsert(tx, serial, &node)?;
         file_upsert(
             tx,
             serial,
@@ -140,20 +143,20 @@ impl PoolFs {
         let (handle, files) = self.reserve_file_handle();
         let serial = self.drives[branch].serial.clone();
         let open_relative = mapped.clone();
+        let passthrough = self.passthrough_enabled;
+        let writable = flags & libc::O_ACCMODE != libc::O_RDONLY || flags & libc::O_TRUNC != 0;
         self.dispatch_open(branch, mapped, flags, move |result| match result {
-            Ok(file) => {
-                files.lock().unwrap().insert(
-                    handle,
-                    OpenFile {
-                        file: Arc::new(file),
-                        serial,
-                        relative: open_relative,
-                        branch,
-                        written: false,
-                    },
-                );
-                reply.opened(handle, DIRECT_IO);
-            }
+            Ok(file) => finish_open(
+                reply,
+                file,
+                passthrough,
+                handle,
+                &files,
+                serial,
+                open_relative,
+                branch,
+                writable,
+            ),
             Err(code) => reply.error(code),
         });
     }
@@ -300,7 +303,7 @@ impl PoolFs {
         reply: ReplyEmpty,
     ) {
         let removed = self.files.lock().unwrap().remove(&fh);
-        if let Some(open) = removed
+        if let Some(open) = removed.as_ref()
             && open.written
             && !self.layout.read_only
         {
@@ -309,6 +312,7 @@ impl PoolFs {
             self.refresh_snapshot(&open.serial);
         }
         reply.ok();
+        drop(removed);
     }
 
     pub(super) fn create_inner(
@@ -366,6 +370,7 @@ impl PoolFs {
                         relative: open_relative.clone(),
                         branch,
                         written: flags & libc::O_TRUNC != 0,
+                        backing: None,
                     },
                 );
                 let node = CatalogNode::from_metadata(&open_relative, &metadata, None);
@@ -433,6 +438,7 @@ impl PoolFs {
                 relative: mapped,
                 branch,
                 written: true,
+                backing: None,
             },
         );
         let ino = self.inodes.id(&relative);

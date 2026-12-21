@@ -51,6 +51,8 @@ The built-in FUSE pool answers `readdir`, `lookup`, `getattr`, `readlink`, and `
 
 Pool writes (`create`, `mkdir`, `write`, `setattr` size, `rename`, `link`, `unlink`, and `rmdir`) update the catalog in the same SQLite transaction as the file operation. A failed operation rolls the catalog back, and a readdir immediately after a write shows the change without a rescan. When a written file is flushed or released, the pool reads its container header and stores it in the catalog row; a header read failure keeps the file and stores `no header` with the reason.
 
+With `[fuse] passthrough = "auto"` (the default), reads and writes of an opened file go straight to the backing file on its branch disk instead of through the userspace pool loop. Passthrough needs kernel 6.9 or newer and the `FUSE_PASSTHROUGH` capability. If either is missing, the mount logs one line and falls back to userspace I/O. A file whose backing registration fails also stays on userspace I/O. Opened files are still checked for read-only mounts. On write close, the pool refreshes the catalog entry, container header, and disk snapshot from the backing file. Use `passthrough = "off"` to disable it.
+
 Use `hddctl catalog rescan` for changes made outside the pool, such as copies onto a mounted branch. It reports new, changed, and deleted files for each disk. Add `--full` to wake sleeping disks and rescan them; the default leaves sleeping disks and their catalog entries untouched.
 
 ## Library audit

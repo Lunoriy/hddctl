@@ -359,6 +359,31 @@ mod tests {
     }
 
     #[test]
+    fn passthrough_defaults_to_auto_and_accepts_off() -> Result<()> {
+        use crate::pool::PassthroughMode;
+        let dir = tempfile::tempdir()?;
+        let base = "merged = \"/pool\"\n";
+        let auto = dir.path().join("auto.toml");
+        std::fs::write(&auto, format!("{base}[fuse]\nenabled = true\n"))?;
+        assert_eq!(Pool::load(&auto)?.fuse.passthrough, PassthroughMode::Auto);
+
+        let off = dir.path().join("off.toml");
+        std::fs::write(
+            &off,
+            format!("{base}[fuse]\nenabled = true\npassthrough = \"off\"\n"),
+        )?;
+        assert_eq!(Pool::load(&off)?.fuse.passthrough, PassthroughMode::Off);
+
+        let invalid = dir.path().join("invalid.toml");
+        std::fs::write(
+            &invalid,
+            format!("{base}[fuse]\nenabled = true\npassthrough = \"on\"\n"),
+        )?;
+        assert!(Pool::load(&invalid).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn rejects_unsafe_child_names() {
         assert!(child(Path::new("anime"), OsStr::new("episode.mkv")).is_some());
         assert!(child(Path::new("anime"), OsStr::new("..")).is_none());
