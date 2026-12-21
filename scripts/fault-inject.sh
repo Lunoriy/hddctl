@@ -81,7 +81,7 @@ load_state() {
 reload_table() {
     local name="$1"
     local table="$2"
-    dmsetup suspend "$name" >/dev/null
+    dmsetup suspend --noflush "$name" >/dev/null
     if ! dmsetup reload "$name" --table "$table" >/dev/null; then
         dmsetup resume "$name" >/dev/null 2>&1 || true
         die "could not reload table for $name"
