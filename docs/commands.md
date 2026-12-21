@@ -63,6 +63,8 @@ With `[fuse] passthrough = "auto"` (the default), reads and writes of an opened 
 
 Use `hddctl catalog rescan` for changes made outside the pool, such as copies onto a mounted branch. It reports new, changed, and deleted files for each disk. Add `--full` to wake sleeping disks and rescan them; the default leaves sleeping disks and their catalog entries untouched.
 
+If a branch returns an I/O error or disappears, the pool returns a clear error (`EIO` or the filesystem errno) to that caller and does not hang. It rolls back the catalog transaction for the failed operation, so a failed write never leaves a catalog row with bytes that are not on disk. The branch is marked failed/offline in `<catalog>.branch-health`; other branches keep serving reads and writes, and `hddctl doctor` shows a `branch <name>: failed (offline, ...)` line with level `fail`. Once a branch responds to a small write probe again, the pool clears the mark and resumes using it; remounting a disappeared branch or restarting the pool also clears stale marks. `ENOSPC` is reported to the caller but does not mark a branch as failed.
+
 ## Library audit
 
 `hddctl audit --json` includes disk notices and per-show findings. Each episode lists its paths once, with any duplicate, upgrade, or file problems attached. `--fixable` limits findings to deletion or rename candidates. Audit opens the catalog read-only and never opens a library file or wakes a disk for header checks. Disks that Linux reports as suspended show `skipped, disk asleep`. Their cached names, sizes, and container headers still count toward inventory and findings.

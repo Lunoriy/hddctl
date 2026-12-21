@@ -12,6 +12,7 @@ include!("support/part11_headers.rs");
 include!("support/part12_backup.rs");
 include!("support/part13_compat.rs");
 include!("support/part14_crash.rs");
+include!("support/part15_faults.rs");
 
 #[test]
 fn selftest_checks_fuse_transfer_and_views_and_cleans_up() -> Result<()> {

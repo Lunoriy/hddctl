@@ -186,7 +186,19 @@ pub(crate) fn checks_with(
     let empty_disks = Vec::new();
     let disk_list = disks.as_deref().unwrap_or(&empty_disks);
 
+    let branch_failures = crate::branch_health::load(&config.catalog);
     for drive in &config.drives {
+        if let Some(failure) = branch_failures.get(&drive.serial) {
+            checks.push(Check::new(
+                format!(
+                    "branch {}: failed (offline, {}: {})",
+                    drive.name,
+                    crate::branch_health::errno_name(failure.errno),
+                    one_line(&failure.message),
+                ),
+                Level::Fail,
+            ));
+        }
         let (state, ok) = crate::encryption::describe(&config.encryption, drive, disk_list);
         checks.push(Check::new(
             format!(

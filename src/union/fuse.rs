@@ -29,6 +29,7 @@ pub(super) const TTL: Duration = Duration::ZERO;
 pub(super) struct BranchState {
     pub(super) was_mounted: bool,
     wake: Option<Arc<wake::Attempt>>,
+    failure: Mutex<Option<crate::branch_health::BranchFailure>>,
 }
 
 #[derive(Clone)]
@@ -106,12 +107,20 @@ impl Inodes {
 impl PoolFs {
     fn new(layout: Layout, pool: &Pool, linux: Linux, spin_up: wake::SpinUp) -> Result<Self> {
         let mounts = linux.mounts().unwrap_or_default();
+        let failures = crate::branch_health::load(&pool.catalog);
         let branches = layout
             .branches
             .iter()
-            .map(|branch| BranchState {
+            .enumerate()
+            .map(|(index, branch)| BranchState {
                 was_mounted: mounts.iter().any(|mount| mount.target == branch.root),
                 wake: None,
+                failure: Mutex::new(
+                    pool.drives
+                        .get(index)
+                        .and_then(|drive| failures.get(&drive.serial))
+                        .cloned(),
+                ),
             })
             .collect();
         // SAFETY: geteuid and getegid take no arguments and have no memory preconditions.
@@ -157,10 +166,13 @@ impl PoolFs {
             let name = filesystem.layout.branches[branch].name.clone();
             if let Err(error) = filesystem.catalog.scan_diff(&drive, &root, || Ok(())) {
                 eprintln!("hddctl pool: could not index {name}: {error:#}");
-            } else if let Err(error) =
-                crate::backup::refresh_with(pool, &drive, &filesystem.linux)
-            {
-                eprintln!("hddctl pool: could not write snapshot for {name}: {error:#}");
+            } else {
+                filesystem.clear_branch_failure(branch);
+                if let Err(error) =
+                    crate::backup::refresh_with(pool, &drive, &filesystem.linux)
+                {
+                    eprintln!("hddctl pool: could not write snapshot for {name}: {error:#}");
+                }
             }
         }
         Ok(filesystem)

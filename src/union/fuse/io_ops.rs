@@ -7,6 +7,7 @@ use crate::catalog::{
     CatalogNode, NodeKind, all_nodes, file_delete, file_upsert, node_delete, node_upsert,
     nodes_by_inode,
 };
+use crate::fault;
 use crate::union::{Layout, child};
 use fuser::{
     ReplyAttr, ReplyCreate, ReplyData, ReplyEmpty, ReplyEntry, ReplyOpen, ReplyStatfs, ReplyWrite,
@@ -142,6 +143,9 @@ impl PoolFs {
             Ok(found) => found,
             Err(code) => return reply.error(code),
         };
+        if self.encrypted_pool.is_none() && !self.branch_available(branch) {
+            return reply.error(libc::EIO);
+        }
         let (handle, files) = self.reserve_file_handle();
         let serial = self.drives[branch].serial.clone();
         let open_relative = mapped.clone();
@@ -180,7 +184,15 @@ impl PoolFs {
         let Some(open) = self.open_file(fh) else {
             return reply.error(libc::EBADF);
         };
+        let branch = open.branch;
+        if self.encrypted_pool.is_none() && !self.branch_available(branch) {
+            return reply.error(libc::EIO);
+        }
         let file = open.file;
+        if let Err(error) = fault::check("read") {
+            let code = io_error(&error);
+            return reply.error(self.note_branch_error(branch, code, "read failed"));
+        }
         let mut buffer = vec![0u8; size as usize];
         let mut filled = 0;
         while filled < buffer.len() {
@@ -188,7 +200,10 @@ impl PoolFs {
                 Ok(0) => break,
                 Ok(read) => filled += read,
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                Err(error) => return reply.error(io_error(&error)),
+                Err(error) => {
+                    let code = io_error(&error);
+                    return reply.error(self.note_branch_error(branch, code, "read failed"));
+                }
             }
         }
         buffer.truncate(filled);
@@ -219,8 +234,17 @@ impl PoolFs {
         let file = open.file.clone();
         let serial = open.serial.clone();
         let relative = open.relative.clone();
-        let branch_path = self.layout.branch_path(open.branch, &relative);
+        let branch = open.branch;
+        if self.encrypted_pool.is_none() && !self.branch_available(branch) {
+            return reply.error(libc::EIO);
+        }
+        let branch_path = self.layout.branch_path(branch, &relative);
+        if let Err(error) = fault::check("write") {
+            let code = io_error(&error);
+            return reply.error(self.note_branch_error(branch, code, "write failed"));
+        }
         let mut written = 0usize;
+        let mut write_error = None;
         let result = self.catalog.with_transaction(|tx| -> anyhow::Result<()> {
             while written < data.len() {
                 match file.write_at(&data[written..], offset + written as u64) {
@@ -228,9 +252,11 @@ impl PoolFs {
                     Ok(count) => written += count,
                     Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
                     Err(error) => {
+                        let code = io_error(&error);
                         if written == 0 {
-                            return Err(fuse_err(io_error(&error)));
+                            return Err(fuse_err(code));
                         }
+                        write_error = Some(code);
                         break;
                     }
                 }
@@ -243,13 +269,22 @@ impl PoolFs {
         });
         match result {
             Ok(()) => {
+                if let Some(code) = write_error {
+                    self.note_branch_error(branch, code, "write failed");
+                }
                 if let Some(open) = self.files.lock().unwrap().get_mut(&fh) {
                     open.written = true;
                 }
                 self.refresh_snapshot(&serial);
                 reply.written(written as u32);
             }
-            Err(error) => reply.error(code_of(&error)),
+            Err(error) => {
+                let code = code_of(&error);
+                if error.downcast_ref::<FuseCode>().is_some() {
+                    self.note_branch_error(branch, code, "write failed");
+                }
+                reply.error(code);
+            }
         }
     }
 
@@ -262,7 +297,17 @@ impl PoolFs {
         reply: ReplyEmpty,
     ) {
         if let Some(open) = self.open_file(fh) {
-            let _ = open.file.sync_data();
+            if self.encrypted_pool.is_none() && !self.branch_available(open.branch) {
+                return reply.error(libc::EIO);
+            }
+            if let Err(error) = fault::check("fsync") {
+                let code = io_error(&error);
+                return reply.error(self.note_branch_error(open.branch, code, "flush failed"));
+            }
+            if let Err(error) = open.file.sync_data() {
+                let code = io_error(&error);
+                return reply.error(self.note_branch_error(open.branch, code, "flush failed"));
+            }
             if open.written && !self.layout.read_only {
                 let branch_path = self.layout.branch_path(open.branch, &open.relative);
                 refresh_header(&mut self.catalog, &open.serial, &open.relative, &branch_path);
@@ -283,6 +328,13 @@ impl PoolFs {
         let Some(open) = self.open_file(fh) else {
             return reply.error(libc::EBADF);
         };
+        if self.encrypted_pool.is_none() && !self.branch_available(open.branch) {
+            return reply.error(libc::EIO);
+        }
+        if let Err(error) = fault::check("fsync") {
+            let code = io_error(&error);
+            return reply.error(self.note_branch_error(open.branch, code, "fsync failed"));
+        }
         let result = if datasync {
             open.file.sync_data()
         } else {
@@ -290,7 +342,10 @@ impl PoolFs {
         };
         match result {
             Ok(()) => reply.ok(),
-            Err(error) => reply.error(io_error(&error)),
+            Err(error) => {
+                let code = io_error(&error);
+                reply.error(self.note_branch_error(open.branch, code, "fsync failed"));
+            }
         }
     }
 
@@ -577,7 +632,15 @@ impl PoolFs {
         let file = open.file.clone();
         let serial = open.serial.clone();
         let relative = open.relative.clone();
-        let branch_path = self.layout.branch_path(open.branch, &relative);
+        let branch = open.branch;
+        if self.encrypted_pool.is_none() && !self.branch_available(branch) {
+            return reply.error(libc::EIO);
+        }
+        let branch_path = self.layout.branch_path(branch, &relative);
+        if let Err(error) = fault::check("fallocate") {
+            let code = io_error(&error);
+            return reply.error(self.note_branch_error(branch, code, "fallocate failed"));
+        }
         let result = self.catalog.with_transaction(|tx| -> anyhow::Result<()> {
             // SAFETY: file is a live file descriptor owned by the open handle.
             let result = unsafe { libc::fallocate(file.as_raw_fd(), mode, offset, length) };
@@ -598,7 +661,13 @@ impl PoolFs {
                 self.refresh_snapshot(&serial);
                 reply.ok();
             }
-            Err(error) => reply.error(code_of(&error)),
+            Err(error) => {
+                let code = code_of(&error);
+                if error.downcast_ref::<FuseCode>().is_some() {
+                    self.note_branch_error(branch, code, "fallocate failed");
+                }
+                reply.error(code);
+            }
         }
     }
 
@@ -983,6 +1052,10 @@ impl PoolFs {
         let serial = self.drives[branch].serial.clone();
         let mapped_for_tx = mapped.clone();
         let destination_for_tx = destination_relative.clone();
+        if let Err(error) = fault::check("rename") {
+            let code = io_error(&error);
+            return reply.error(self.note_branch_error(branch, code, "rename failed"));
+        }
         let result = self.catalog.with_transaction(|tx| -> anyhow::Result<()> {
             ensure_parents(tx, &layout, &serial, branch, &destination_for_tx)?;
             let from = layout.branch_path(branch, &mapped_for_tx);
@@ -1040,18 +1113,35 @@ impl PoolFs {
                 self.refresh_snapshot(&serial);
                 reply.ok();
             }
-            Err(error) => reply.error(code_of(&error)),
+            Err(error) => {
+                let code = code_of(&error);
+                if error.downcast_ref::<FuseCode>().is_some() {
+                    self.note_branch_error(branch, code, "rename failed");
+                }
+                reply.error(code);
+            }
         }
     }
 
     pub(super) fn statfs_inner(&mut self, _: &Request<'_>, _: u64, reply: ReplyStatfs) {
         let mut blocks = 0u64;
         let mut free = 0u64;
+        let mut attempted = 0u32;
+        let mut failed = 0u32;
+        let mut last_error = libc::EIO;
         for branch in 0..self.layout.branches.len() {
             if self.is_waking(branch)
                 || self.is_passively_sleeping(branch)
                 || !self.branch_available(branch)
             {
+                continue;
+            }
+            attempted += 1;
+            if let Err(error) = fault::check("statfs") {
+                let code = io_error(&error);
+                self.note_branch_error(branch, code, "statfs failed");
+                failed += 1;
+                last_error = code;
                 continue;
             }
             let root = &self.layout.branches[branch].root;
@@ -1062,6 +1152,12 @@ impl PoolFs {
             let mut stats: libc::statvfs = unsafe { std::mem::zeroed() };
             // SAFETY: path is valid and stats is writable.
             if unsafe { libc::statvfs(path.as_ptr(), &mut stats) } != 0 {
+                let code = io::Error::last_os_error()
+                    .raw_os_error()
+                    .unwrap_or(libc::EIO);
+                self.note_branch_error(branch, code, "statfs failed");
+                failed += 1;
+                last_error = code;
                 continue;
             }
             let block = if stats.f_frsize != 0 {
@@ -1071,6 +1167,9 @@ impl PoolFs {
             };
             blocks = blocks.saturating_add(stats.f_blocks.saturating_mul(block));
             free = free.saturating_add(stats.f_bavail.saturating_mul(block));
+        }
+        if attempted > 0 && failed == attempted {
+            return reply.error(last_error);
         }
         const UNIT: u64 = 4096;
         reply.statfs(
