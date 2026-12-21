@@ -441,7 +441,6 @@ fn fuse_branch_disappears_mid_operation() -> Result<()> {
     );
     wait_fault_catalog(&root, &d1, "FAULT-1")?;
     wait_fault_catalog(&root, &d2, "FAULT-2")?;
-    drop(_handle);
     stop_pool_mount(&mut cleanup, &merged)?;
     drop(cleanup);
 
