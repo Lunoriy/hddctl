@@ -450,3 +450,66 @@ fn parses_fake_proc_mounts_options_and_branch_override() -> Result<()> {
     assert_eq!(mount_unit_name(Path::new("/mnt/pool")), "mnt-pool.mount");
     Ok(())
 }
+
+#[test]
+fn boundary_checksum_covers_size_and_first_and_last_megabyte() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let path = temp.path().join("episode.mkv");
+    let size = 2 * 1024 * 1024 + 123;
+    let original = vec![1_u8; size];
+    fs::write(&path, &original)?;
+    let checksum = super::apply::boundary_checksum(&path, size as u64)?;
+    assert!(super::apply::verify_against(&path, size as u64, &checksum).is_ok());
+    assert!(super::apply::verify_against(&path, size as u64 + 1, &checksum).is_err());
+
+    let mut changed = original.clone();
+    changed[0] = 2;
+    fs::write(&path, &changed)?;
+    assert_ne!(super::apply::boundary_checksum(&path, size as u64)?, checksum);
+
+    let mut changed = original.clone();
+    changed[size - 1] = 2;
+    fs::write(&path, &changed)?;
+    assert_ne!(super::apply::boundary_checksum(&path, size as u64)?, checksum);
+    Ok(())
+}
+
+#[test]
+fn journal_contains_show_paths_bytes_disk_and_state() -> Result<()> {
+    let fixture = make_fixture(0)?;
+    write_file(&fixture.branches[0], "anime/Split/Split - 01.mkv", 50)?;
+    write_file(&fixture.branches[1], "anime/Split/Split - 02.mkv", 70)?;
+    let probe = FakeProbe::new()
+        .awake("/dev/sda1", 1000)
+        .awake("/dev/sdb1", 1000)
+        .space(&fixture.branches[0], 500, 1000)
+        .space(&fixture.branches[1], 500, 1000);
+    let plan = build(&fixture, &probe, &[], None)?;
+    let journal = super::apply::build_journal(&plan);
+    let value = serde_json::to_value(&journal)?;
+    assert_eq!(value["version"], 1);
+    let shows = value["shows"].as_array().unwrap();
+    assert_eq!(shows.len(), 1);
+    assert_eq!(shows[0]["show"], "anime/Split");
+    assert_eq!(shows[0]["state"], "pending");
+    let steps = shows[0]["steps"].as_array().unwrap();
+    assert_eq!(steps.len(), 1);
+    assert_eq!(steps[0]["show"], "anime/Split");
+    assert_eq!(steps[0]["bytes"], 70);
+    assert_eq!(steps[0]["disk"], "d1");
+    assert_eq!(steps[0]["source_disk"], "d2");
+    assert_eq!(steps[0]["state"], "pending");
+    assert!(
+        steps[0]["source_path"]
+            .as_str()
+            .unwrap()
+            .ends_with("disk2/anime/Split/Split - 02.mkv")
+    );
+    assert!(
+        steps[0]["target_path"]
+            .as_str()
+            .unwrap()
+            .ends_with("disk1/anime/Split/Split - 02.mkv")
+    );
+    Ok(())
+}

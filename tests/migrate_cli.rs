@@ -161,15 +161,24 @@ cat lsblk.json"#,
     }
 
     fn command(&self, args: &[&str]) -> Result<Output> {
+        self.command_env(args, &[])
+    }
+
+    fn command_env(&self, args: &[&str], envs: &[(&str, &str)]) -> Result<Output> {
         let bin = self.root.join("bin");
-        Ok(Command::new(env!("CARGO_BIN_EXE_hddctl"))
+        let mut command = Command::new(env!("CARGO_BIN_EXE_hddctl"));
+        command
             .current_dir(&self.root)
             .args(args)
             .env("PATH", fake_path(&bin)?)
             .env("HDDCTL_MOUNTS", self.root.join("mounts"))
             .env("HDDCTL_SYSFS", self.root.join("sys"))
             .env("HDDCTL_UDEV_DATA", self.root.join("udev"))
-            .output()?)
+            .env("HDDCTL_MIGRATE_JOURNAL", self.root.join("migrate-journal.json"));
+        for (key, value) in envs {
+            command.env(key, value);
+        }
+        Ok(command.output()?)
     }
 }
 
@@ -266,15 +275,16 @@ fn migrate_dry_run_is_read_only_and_prints_json_plan() -> Result<()> {
 }
 
 #[test]
-fn migrate_apply_is_reserved_and_exits_two() -> Result<()> {
+fn migrate_apply_requires_yes() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let output = Command::new(env!("CARGO_BIN_EXE_hddctl"))
         .current_dir(temp.path())
         .args(["migrate", "--apply"])
         .output()?;
     assert_eq!(output.status.code(), Some(2), "{}", output_text(&output));
-    assert_eq!(String::from_utf8(output.stdout)?, "not implemented yet\n");
-    assert!(output.stderr.is_empty());
+    let stderr = String::from_utf8(output.stderr)?;
+    assert!(stderr.contains("--yes"), "{stderr}");
+    assert!(output.stdout.is_empty());
     Ok(())
 }
 
@@ -346,5 +356,121 @@ fn migrate_text_reports_missing_config_branch_with_a_fix() -> Result<()> {
     let stderr = String::from_utf8(output.stderr)?;
     assert!(stderr.contains("is not in"), "{stderr}");
     assert!(stderr.contains("add a [[drives]] entry"), "{stderr}");
+    Ok(())
+}
+
+#[test]
+fn migrate_apply_then_rollback_restores_regular_branches() -> Result<()> {
+    let fixture = Fixture::new()?;
+    for (branch, relative, bytes) in [
+        (
+            &fixture.branches[0],
+            "anime/Show/Show - 01.mkv",
+            &b"first episode"[..],
+        ),
+        (
+            &fixture.branches[1],
+            "anime/Show/Show - 02.mkv",
+            &b"second episode is longer"[..],
+        ),
+    ] {
+        let path = branch.join(relative);
+        fs::create_dir_all(path.parent().unwrap())?;
+        fs::write(path, bytes)?;
+    }
+    let mut before = tree(&fixture.branches[0])?;
+    before.extend(tree(&fixture.branches[1])?);
+    let output = fixture.command(&["migrate", "--apply", "--yes"])?;
+    let stdout = String::from_utf8(success(output)?)?;
+    assert!(stdout.contains("bytes done"), "{stdout}");
+    assert!(stdout.contains("bytes left"), "{stdout}");
+    assert!(
+        stdout.contains("Summary: moved 1 shows, skipped 0 shows, failed 0 shows"),
+        "{stdout}"
+    );
+    assert_eq!(
+        fs::read(fixture.branches[0].join("anime/Show/Show - 02.mkv"))?,
+        b"second episode is longer"
+    );
+    assert!(!fixture.branches[1].join("anime/Show/Show - 02.mkv").exists());
+    let journal: Value = serde_json::from_slice(&fs::read(fixture.root.join("migrate-journal.json"))?)?;
+    assert_eq!(journal["shows"][0]["state"], "done");
+    assert_eq!(journal["shows"][0]["steps"][0]["state"], "moved");
+
+    let output = fixture.command(&["migrate", "--rollback"])?;
+    let stdout = String::from_utf8(success(output)?)?;
+    assert!(stdout.contains("Rolled back show anime/Show"), "{stdout}");
+    let mut after = tree(&fixture.branches[0])?;
+    after.extend(tree(&fixture.branches[1])?);
+    assert_eq!(after, before);
+    let journal: Value = serde_json::from_slice(&fs::read(fixture.root.join("migrate-journal.json"))?)?;
+    assert_eq!(journal["shows"][0]["state"], "rolled_back");
+    assert_eq!(journal["shows"][0]["steps"][0]["state"], "rolled_back");
+    Ok(())
+}
+
+#[test]
+fn migrate_apply_resumes_after_crash_on_regular_branches() -> Result<()> {
+    let fixture = Fixture::new()?;
+    for (branch, relative, bytes) in [
+        (&fixture.branches[0], "anime/One/One - 01.mkv", 10_usize),
+        (&fixture.branches[1], "anime/One/One - 02.mkv", 20),
+        (&fixture.branches[0], "anime/Two/Two - 01.mkv", 30),
+        (&fixture.branches[1], "anime/Two/Two - 02.mkv", 40),
+    ] {
+        let path = branch.join(relative);
+        fs::create_dir_all(path.parent().unwrap())?;
+        fs::write(path, vec![7_u8; bytes])?;
+    }
+    let crash = fixture.command_env(
+        &["migrate", "--apply", "--yes"],
+        &[("HDDCTL_MIGRATE_TEST_CRASH_AFTER_FILES", "1")],
+    )?;
+    assert_eq!(crash.status.code(), Some(86), "{}", output_text(&crash));
+    let journal: Value = serde_json::from_slice(&fs::read(fixture.root.join("migrate-journal.json"))?)?;
+    assert_eq!(journal["shows"][0]["state"], "in_progress");
+    assert_eq!(journal["shows"][0]["steps"][0]["state"], "moved");
+    assert_eq!(journal["shows"][1]["state"], "pending");
+
+    let output = fixture.command(&["migrate", "--resume"])?;
+    success(output)?;
+    let journal: Value = serde_json::from_slice(&fs::read(fixture.root.join("migrate-journal.json"))?)?;
+    let shows = journal["shows"].as_array().unwrap();
+    assert!(shows.iter().all(|show| show["state"] == "done"));
+    assert!(
+        shows
+            .iter()
+            .all(|show| show["steps"][0]["state"] == "moved")
+    );
+    Ok(())
+}
+
+#[test]
+fn migrate_apply_verification_failure_keeps_regular_source() -> Result<()> {
+    let fixture = Fixture::new()?;
+    for (branch, relative) in [
+        (&fixture.branches[0], "anime/Show/Show - 01.mkv"),
+        (&fixture.branches[1], "anime/Show/Show - 02.mkv"),
+    ] {
+        let path = branch.join(relative);
+        fs::create_dir_all(path.parent().unwrap())?;
+        fs::write(path, vec![7_u8; 64])?;
+    }
+    let output = fixture.command_env(
+        &["migrate", "--apply", "--yes"],
+        &[("HDDCTL_MIGRATE_TEST_CORRUPT_TARGET", "1")],
+    )?;
+    assert_eq!(output.status.code(), Some(1), "{}", output_text(&output));
+    let stdout = String::from_utf8(output.stdout)?;
+    assert!(stdout.contains("Failed show anime/Show"), "{stdout}");
+    assert!(stdout.contains("verification failed"), "{stdout}");
+    assert_eq!(
+        fs::read(fixture.branches[1].join("anime/Show/Show - 02.mkv"))?,
+        vec![7_u8; 64]
+    );
+    assert!(!fixture.branches[0].join("anime/Show/Show - 02.mkv").exists());
+    let journal: Value = serde_json::from_slice(&fs::read(fixture.root.join("migrate-journal.json"))?)?;
+    assert_eq!(journal["shows"][0]["state"], "failed");
+    assert_eq!(journal["shows"][0]["steps"][0]["state"], "failed");
     Ok(())
 }

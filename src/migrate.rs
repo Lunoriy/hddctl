@@ -12,19 +12,32 @@ use std::fs;
 use std::io::Write;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Component, Path, PathBuf};
+use std::process::ExitCode;
 use walkdir::WalkDir;
+
+mod apply;
 
 pub const DEFAULT_MINFREESPACE: u64 = 4 * 1024 * 1024 * 1024;
 pub const DEFAULT_CREATE_POLICY: &str = "epmfs";
+pub const DEFAULT_JOURNAL: &str = "/var/lib/hddctl/migrate-journal.json";
 
 #[derive(Args)]
 pub struct Options {
     /// Print the plan without changing anything (default).
-    #[arg(long, conflicts_with = "apply")]
+    #[arg(long, conflicts_with_all = ["apply", "resume", "rollback"])]
     pub dry_run: bool,
-    /// Apply the migration. Not implemented yet.
-    #[arg(long)]
+    /// Apply the migration plan. Requires --yes.
+    #[arg(long, requires = "yes", conflicts_with_all = ["dry_run", "resume", "rollback"])]
     pub apply: bool,
+    /// Confirm --apply and move files.
+    #[arg(long, requires = "apply")]
+    pub yes: bool,
+    /// Continue an interrupted migration from the journal.
+    #[arg(long, conflicts_with_all = ["dry_run", "apply", "rollback", "yes"])]
+    pub resume: bool,
+    /// Undo recorded moves using the journal.
+    #[arg(long, conflicts_with_all = ["dry_run", "apply", "resume", "yes"])]
+    pub rollback: bool,
     /// Comma-separated mergerfs branch paths.
     #[arg(long, value_delimiter = ',', value_name = "PATH")]
     pub branches: Vec<PathBuf>,
@@ -213,11 +226,23 @@ struct BuildInput<'a> {
     mounts_path: &'a str,
 }
 
-pub fn run(pool: &Pool, config_path: &Path, options: &Options, output: impl Write) -> Result<()> {
+pub fn run(
+    pool: &Pool,
+    config_path: &Path,
+    options: &Options,
+    mut output: impl Write,
+) -> Result<ExitCode> {
+    let journal = journal_path();
+    if options.rollback {
+        return apply::rollback(pool, &journal, &mut output);
+    }
     let mounts_path = env::var_os("HDDCTL_MOUNTS")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("/proc/mounts"));
     let mounts = read_mounts(&mounts_path)?;
+    if options.resume {
+        return apply::resume(pool, &journal, &mounts, &mut output);
+    }
     let catalog = load_catalog(pool)?;
     let linux = Linux::default();
     let probe = RealProbe::new(&linux);
@@ -230,12 +255,21 @@ pub fn run(pool: &Pool, config_path: &Path, options: &Options, output: impl Writ
         catalog: catalog.as_ref(),
         mounts_path: &mounts_path.display().to_string(),
     })?;
+    if options.apply {
+        return apply::apply(pool, &plan, &mounts, &journal, &mut output);
+    }
     if options.json {
-        report::write_json(&plan, output)
+        report::write_json(&plan, output)?;
     } else {
         write_text(&plan, output)?;
-        Ok(())
     }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn journal_path() -> PathBuf {
+    env::var_os("HDDCTL_MIGRATE_JOURNAL")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(DEFAULT_JOURNAL))
 }
 
 fn load_catalog(pool: &Pool) -> Result<Option<Snapshot>> {

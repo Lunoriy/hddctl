@@ -221,13 +221,8 @@ fn main() -> Result<ExitCode> {
         });
     }
     if let Command::Migrate(options) = &cli.command {
-        if options.apply {
-            println!("not implemented yet");
-            return Ok(ExitCode::from(2));
-        }
         let config = Pool::load(&cli.config)?;
-        migrate::run(&config, &cli.config, options, &mut io::stdout().lock())?;
-        return Ok(ExitCode::SUCCESS);
+        return migrate::run(&config, &cli.config, options, &mut io::stdout().lock());
     }
     if let Command::Selftest(options) = &cli.command {
         return selftest::run(options, &cli.config, &mut io::stdout().lock());
