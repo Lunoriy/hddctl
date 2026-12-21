@@ -1,6 +1,7 @@
 use super::{ListEntry, PoolFs};
-use crate::devices::{Linux, Spin};
-use crate::pool::matching_disk;
+use crate::devices::Linux;
+use crate::pool::Allocation;
+use crate::union::show_root;
 use fuser::{FileAttr, FileType};
 use std::collections::BTreeMap;
 use std::ffi::{CString, OsString};
@@ -77,7 +78,7 @@ impl PoolFs {
         }
     }
 
-    pub(super) fn metadata_attr(&self, metadata: &Metadata, ino: u64) -> FileAttr {
+    pub(super) fn metadata_attr(metadata: &Metadata, ino: u64) -> FileAttr {
         let kind = metadata_kind(metadata);
         FileAttr {
             ino,
@@ -98,26 +99,12 @@ impl PoolFs {
         }
     }
 
-    pub(super) fn is_sleeping(&self, branch: usize) -> bool {
-        let linux = Linux::default();
-        let Ok(disks) = linux.disks() else {
-            return false;
-        };
-        let Ok(Some(disk)) = matching_disk(&self.drives[branch], &disks) else {
-            return false;
-        };
-        linux.spin(disk) == Spin::Standby
-    }
-
     pub(super) fn branch_available(&self, branch: usize) -> bool {
-        let root = &self.layout.branches[branch].root;
-        if self.branches[branch].was_mounted {
-            Linux::default().mounts().is_ok_and(|mounts| {
-                mounts.iter().any(|mount| mount.target == *root)
-            })
-        } else {
-            fs::metadata(root).is_ok_and(|metadata| metadata.is_dir())
-        }
+        branch_available(
+            &self.linux,
+            &self.layout.branches[branch].root,
+            self.branches[branch].was_mounted,
+        )
     }
 
     pub(super) fn cached_entry(&self, branch: usize, relative: &Path) -> Option<Metadata> {
@@ -165,8 +152,22 @@ impl PoolFs {
         Ok(Some(entries))
     }
 
-    pub(super) fn invalidate(&mut self, branch: usize) {
-        self.branches[branch].cache.clear();
+    pub(super) fn cache_entry(&mut self, branch: usize, path: &Path, metadata: Option<Metadata>) {
+        let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+            return;
+        };
+        let cache = &mut self.branches[branch].cache;
+        if let Some(metadata) = metadata {
+            cache
+                .entry(parent.to_owned())
+                .or_default()
+                .insert(name.to_owned(), metadata);
+        } else {
+            let removed = cache.get_mut(parent).and_then(|entries| entries.remove(name));
+            if removed.is_some_and(|entry| entry.is_dir()) || cache.contains_key(path) {
+                cache.retain(|directory, _| !directory.starts_with(path));
+            }
+        }
     }
 
     pub(super) fn free_bytes(&self, branch: usize) -> Option<u64> {
@@ -196,24 +197,66 @@ impl PoolFs {
         if self.layout.hidden_root_name(relative) {
             return Err(libc::EACCES);
         }
-        let layout = &self.layout;
-        let chosen = layout
-            .choose_new(|branch| {
-                if self.branch_available(branch) {
+        let pinned = self.pinned_parent(relative)?;
+        let chosen = self
+            .layout
+            .choose_destination(pinned, |branch| {
+                if !self.is_waking(branch) && self.branch_available(branch) {
                     self.free_bytes(branch)
                 } else {
                     None
                 }
             })
-            .ok_or(libc::EIO)?;
+            .map_err(|code| match pinned {
+                Some(branch) => self.placement_error(branch, relative, code),
+                None => code,
+            })?;
         Ok((chosen, relative.to_owned()))
     }
 
-    pub(super) fn ensure_parent_dirs(
-        &self,
-        branch: usize,
-        relative: &Path,
-    ) -> Result<(), i32> {
+    pub(super) fn pinned_parent(&mut self, relative: &Path) -> Result<Option<usize>, i32> {
+        if self.layout.allocation != Allocation::Show || self.layout.branch_view(relative).is_some()
+        {
+            return Ok(None);
+        }
+        let Some(root) = relative.parent().and_then(show_root) else {
+            return Ok(None);
+        };
+        let (branch, _, metadata) = self.find_metadata(&root)?;
+        if !metadata.is_dir() {
+            return Err(libc::ENOTDIR);
+        }
+        Ok(Some(branch))
+    }
+
+    pub(super) fn placement_error(&self, branch: usize, relative: &Path, code: i32) -> i32 {
+        if code == libc::ENOSPC && self.layout.allocation == Allocation::Show {
+            eprintln!(
+                "hddctl pool: cannot create {} on {}: no space left (ENOSPC)",
+                relative.display(),
+                self.layout.branches[branch].name
+            );
+        }
+        code
+    }
+
+    pub(super) fn is_show_root(&self, relative: &Path) -> bool {
+        self.layout.allocation == Allocation::Show
+            && self.layout.branch_view(relative).is_none()
+            && show_root(relative).as_deref() == Some(relative)
+    }
+
+    pub(super) fn log_show_placement(&self, branch: usize, relative: &Path) {
+        if self.is_show_root(relative) {
+            eprintln!(
+                "hddctl pool: show {} pinned to {}",
+                relative.display(),
+                self.layout.branches[branch].name
+            );
+        }
+    }
+
+    pub(super) fn ensure_parent_dirs(&self, branch: usize, relative: &Path) -> Result<(), i32> {
         if !self.branch_available(branch) {
             return Err(libc::EIO);
         }
@@ -254,8 +297,13 @@ impl PoolFs {
             }
             let path = self.layout.branch_path(branch, relative);
             match fs::symlink_metadata(path) {
-                Ok(metadata) => return Ok((branch, relative.to_owned(), metadata)),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Ok(metadata) => {
+                    self.cache_entry(branch, relative, Some(metadata.clone()));
+                    return Ok((branch, relative.to_owned(), metadata));
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    self.cache_entry(branch, relative, None);
+                }
                 Err(_) => unavailable = true,
             }
         }
@@ -288,8 +336,14 @@ impl PoolFs {
         }
         let path = self.layout.branch_path(branch, relative);
         match fs::symlink_metadata(path) {
-            Ok(metadata) => Ok((branch, relative.to_owned(), metadata)),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Err(libc::ENOENT),
+            Ok(metadata) => {
+                self.cache_entry(branch, relative, Some(metadata.clone()));
+                Ok((branch, relative.to_owned(), metadata))
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                self.cache_entry(branch, relative, None);
+                Err(libc::ENOENT)
+            }
             Err(_) => Err(libc::EIO),
         }
     }
@@ -386,7 +440,17 @@ impl PoolFs {
             return None;
         }
         let (_, _, metadata) = self.find_metadata(relative).ok()?;
-        Some(self.metadata_attr(&metadata, ino))
+        Some(Self::metadata_attr(&metadata, ino))
+    }
+}
+
+pub(super) fn branch_available(linux: &Linux, root: &Path, was_mounted: bool) -> bool {
+    if was_mounted {
+        linux
+            .mounts()
+            .is_ok_and(|mounts| mounts.iter().any(|mount| mount.target == root))
+    } else {
+        fs::metadata(root).is_ok_and(|metadata| metadata.is_dir())
     }
 }
 

@@ -56,6 +56,7 @@ pub struct Linux {
     sys: PathBuf,
     mountinfo: PathBuf,
     hdparm: PathBuf,
+    lsblk: PathBuf,
     udev: PathBuf,
 }
 
@@ -70,6 +71,7 @@ impl Default for Linux {
             sys: path("HDDCTL_SYSFS", "/sys"),
             mountinfo: path("HDDCTL_MOUNTINFO", "/proc/self/mountinfo"),
             hdparm: "hdparm".into(),
+            lsblk: "lsblk".into(),
             udev: path("HDDCTL_UDEV_DATA", "/run/udev/data"),
         }
     }
@@ -92,7 +94,7 @@ impl Linux {
             "PATH,TYPE,SERIAL,UUID,LABEL,MAJ:MIN,RO"
         };
         let bytes = checked(
-            "lsblk",
+            &self.lsblk,
             ["--json", "--tree", "--paths", "--output", columns],
         )?;
         let mut disks = parse_blocks(&bytes)?;
@@ -168,8 +170,15 @@ impl Linux {
             sys,
             mountinfo,
             hdparm,
+            lsblk: "lsblk".into(),
             udev: PathBuf::new(),
         }
+    }
+
+    #[cfg(all(test, feature = "fuse"))]
+    pub(crate) fn with_lsblk(mut self, command: PathBuf) -> Self {
+        self.lsblk = command;
+        self
     }
 
     pub(crate) fn size_bytes(&self, disk: &Block) -> Option<u64> {
@@ -532,6 +541,7 @@ mod tests {
             sys: root.path().into(),
             mountinfo: root.path().join("mountinfo"),
             hdparm: root.path().join("hdparm"),
+            lsblk: "lsblk".into(),
             udev: root.path().join("udev"),
         };
         let disk = Block {
@@ -621,6 +631,7 @@ printf ' drive state is: %s\n' "$(cat state)"
             sys: root.path().join("sys"),
             mountinfo: root.path().join("mountinfo"),
             hdparm: root.path().join("hdparm"),
+            lsblk: "lsblk".into(),
             udev: root.path().join("udev"),
         };
         fs::write(
