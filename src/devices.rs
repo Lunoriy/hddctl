@@ -70,7 +70,7 @@ impl Default for Linux {
             sys: path("HDDCTL_SYSFS", "/sys"),
             mountinfo: path("HDDCTL_MOUNTINFO", "/proc/self/mountinfo"),
             hdparm: "hdparm".into(),
-            udev: "/run/udev/data".into(),
+            udev: path("HDDCTL_UDEV_DATA", "/run/udev/data"),
         }
     }
 }
@@ -121,22 +121,25 @@ impl Linux {
                     .filter_map(|line| line.strip_prefix("E:")?.split_once('='))
                     .find_map(|(key, value)| (key == name).then_some(value))
             };
-            block.serial = [
-                "SCSI_IDENT_SERIAL",
-                "ID_SCSI_SERIAL",
-                "ID_SERIAL_SHORT",
-                "ID_SERIAL",
-            ]
-            .into_iter()
-            .find_map(property)
-            .map(str::to_owned)
-            .or(block.serial.take());
-            block.uuid = property("ID_FS_UUID_ENC")
-                .map(decode_udev)
-                .or(block.uuid.take());
-            block.label = property("ID_FS_LABEL_ENC")
-                .map(decode_udev)
-                .or(block.label.take());
+            block.serial = block.serial.take().or_else(|| {
+                [
+                    "SCSI_IDENT_SERIAL",
+                    "ID_SCSI_SERIAL",
+                    "ID_SERIAL_SHORT",
+                    "ID_SERIAL",
+                ]
+                .into_iter()
+                .find_map(property)
+                .map(str::to_owned)
+            });
+            block.uuid = block
+                .uuid
+                .take()
+                .or_else(|| property("ID_FS_UUID_ENC").map(decode_udev));
+            block.label = block
+                .label
+                .take()
+                .or_else(|| property("ID_FS_LABEL_ENC").map(decode_udev));
         }
         if block.serial.is_none() && block.kind == "disk" {
             block.serial = fs::read_to_string(
