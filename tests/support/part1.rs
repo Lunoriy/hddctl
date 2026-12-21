@@ -126,8 +126,8 @@ fn create_ext4_loop(root: &Path, label: &str) -> Result<(LoopDevice, String)> {
             .arg(&path),
     )?;
     let shown = command_ok(
-        Command::new("lsblk")
-            .args(["--nodeps", "--noheadings", "--output", "UUID"])
+        Command::new("blkid")
+            .args(["-p", "-s", "UUID", "-o", "value"])
             .arg(&path),
     )?;
     let uuid = String::from_utf8(shown)?.trim().to_owned();
