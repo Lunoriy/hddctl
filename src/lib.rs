@@ -11,6 +11,7 @@ pub mod health;
 pub mod intake;
 pub mod integrity;
 pub mod migrate;
+#[cfg(feature = "fuse")]
 mod fault;
 mod io_stats;
 mod media;

@@ -1,3 +1,5 @@
+#![cfg_attr(not(feature = "fuse"), allow(dead_code))]
+
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
