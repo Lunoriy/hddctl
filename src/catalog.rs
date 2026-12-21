@@ -112,6 +112,7 @@ const NODES_SCHEMA: &str = "
         uid INTEGER NOT NULL,
         gid INTEGER NOT NULL,
         nlink INTEGER NOT NULL,
+        inode INTEGER NOT NULL DEFAULT 0,
         target BLOB,
         PRIMARY KEY (serial, path)
     );
@@ -197,6 +198,7 @@ pub(crate) struct CatalogNode {
     pub uid: u32,
     pub gid: u32,
     pub nlink: u32,
+    pub inode: u64,
     pub target: Option<PathBuf>,
 }
 
@@ -227,6 +229,7 @@ impl CatalogNode {
             uid: metadata.uid(),
             gid: metadata.gid(),
             nlink: u32::try_from(metadata.nlink()).unwrap_or(u32::MAX),
+            inode: metadata.ino(),
             target: target.map(Path::to_path_buf),
         }
     }
@@ -258,6 +261,7 @@ fn node_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<CatalogNode> {
         uid: row.get(8)?,
         gid: row.get(9)?,
         nlink: row.get(10)?,
+        inode: row.get(12)?,
         target: target.map(|bytes| std::ffi::OsString::from_vec(bytes).into()),
     })
 }
@@ -268,13 +272,13 @@ pub(crate) fn node_upsert(
     node: &CatalogNode,
 ) -> Result<()> {
     conn.execute(
-        "INSERT INTO nodes (serial, path, parent, name, kind, size, mtime, mtime_nsec, mode, uid, gid, nlink, target)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+        "INSERT INTO nodes (serial, path, parent, name, kind, size, mtime, mtime_nsec, mode, uid, gid, nlink, inode, target)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
          ON CONFLICT(serial, path) DO UPDATE SET
              parent = excluded.parent, name = excluded.name, kind = excluded.kind,
              size = excluded.size, mtime = excluded.mtime, mtime_nsec = excluded.mtime_nsec,
              mode = excluded.mode, uid = excluded.uid, gid = excluded.gid,
-             nlink = excluded.nlink, target = excluded.target",
+             nlink = excluded.nlink, inode = excluded.inode, target = excluded.target",
         params![
             serial,
             node.path.as_os_str().as_bytes(),
@@ -288,6 +292,7 @@ pub(crate) fn node_upsert(
             node.uid,
             node.gid,
             node.nlink,
+            node.inode as i64,
             node.target
                 .as_ref()
                 .map(|target| target.as_os_str().as_bytes()),
@@ -299,7 +304,7 @@ pub(crate) fn node_upsert(
 #[cfg(feature = "fuse")]
 pub(crate) fn all_nodes(conn: &Connection, serial: &str) -> Result<Vec<CatalogNode>> {
     let mut query = conn.prepare(
-        "SELECT path, parent, name, kind, size, mtime, mtime_nsec, mode, uid, gid, nlink, target
+        "SELECT path, parent, name, kind, size, mtime, mtime_nsec, mode, uid, gid, nlink, target, inode
          FROM nodes WHERE serial = ?1 ORDER BY path",
     )?;
     Ok(query
@@ -314,6 +319,20 @@ pub(crate) fn node_delete(conn: &Connection, serial: &str, path: &Path) -> Resul
         params![serial, path.as_os_str().as_bytes()],
     )?;
     Ok(())
+}
+
+#[cfg(feature = "fuse")]
+pub(crate) fn nodes_by_inode(conn: &Connection, serial: &str, inode: u64) -> Result<Vec<CatalogNode>> {
+    if inode == 0 {
+        return Ok(Vec::new());
+    }
+    let mut query = conn.prepare(
+        "SELECT path, parent, name, kind, size, mtime, mtime_nsec, mode, uid, gid, nlink, target, inode
+         FROM nodes WHERE serial = ?1 AND inode = ?2 ORDER BY path",
+    )?;
+    Ok(query
+        .query_map(params![serial, inode as i64], node_from_row)?
+        .collect::<rusqlite::Result<_>>()?)
 }
 
 pub(crate) fn file_upsert(
@@ -406,7 +425,7 @@ impl Catalog {
     #[cfg(feature = "fuse")]
     pub(crate) fn node(&self, serial: &str, path: &Path) -> Result<Option<CatalogNode>> {
         let mut query = self.0.prepare_cached(
-            "SELECT path, parent, name, kind, size, mtime, mtime_nsec, mode, uid, gid, nlink, target
+            "SELECT path, parent, name, kind, size, mtime, mtime_nsec, mode, uid, gid, nlink, target, inode
              FROM nodes WHERE serial = ?1 AND path = ?2",
         )?;
         let mut rows = query.query_map(
@@ -422,7 +441,7 @@ impl Catalog {
     #[cfg(any(feature = "fuse", test))]
     pub(crate) fn children(&self, serial: &str, parent: &Path) -> Result<Vec<CatalogNode>> {
         let mut query = self.0.prepare_cached(
-            "SELECT path, parent, name, kind, size, mtime, mtime_nsec, mode, uid, gid, nlink, target
+            "SELECT path, parent, name, kind, size, mtime, mtime_nsec, mode, uid, gid, nlink, target, inode
              FROM nodes WHERE serial = ?1 AND parent = ?2 ORDER BY path",
         )?;
         Ok(query
@@ -916,6 +935,7 @@ fn backfill_nodes(tx: &rusqlite::Transaction<'_>) -> Result<()> {
                 uid: 0,
                 gid: 0,
                 nlink: if directory { 2 } else { 1 },
+                inode: 0,
                 target: None,
             };
             insert.execute(params![
@@ -947,7 +967,7 @@ fn has_column(tx: &rusqlite::Transaction<'_>, table: &str, column: &str) -> Resu
 }
 
 fn migrate(db: &mut Connection) -> Result<()> {
-    const VERSION: u32 = 8;
+    const VERSION: u32 = 9;
     let version: u32 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
     ensure!(
         version <= VERSION,
@@ -1052,6 +1072,9 @@ fn migrate(db: &mut Connection) -> Result<()> {
     }
     if version < 8 && !has_column(&tx, "files", "header_json")? {
         tx.execute_batch("ALTER TABLE files ADD COLUMN header_json TEXT;")?;
+    }
+    if version < 9 && !has_column(&tx, "nodes", "inode")? {
+        tx.execute_batch("ALTER TABLE nodes ADD COLUMN inode INTEGER NOT NULL DEFAULT 0;")?;
     }
     tx.pragma_update(None, "user_version", VERSION)?;
     tx.commit()?;

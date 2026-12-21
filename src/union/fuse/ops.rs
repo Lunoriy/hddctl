@@ -235,6 +235,19 @@ impl Filesystem for PoolFs {
         self.create_inner(req, parent, name, mode, umask, flags, reply);
     }
 
+    fn fallocate(
+        &mut self,
+        req: &Request<'_>,
+        ino: u64,
+        fh: u64,
+        offset: i64,
+        length: i64,
+        mode: i32,
+        reply: ReplyEmpty,
+    ) {
+        self.fallocate_inner(req, ino, fh, offset, length, mode, reply);
+    }
+
     fn mknod(
         &mut self,
         req: &Request<'_>,

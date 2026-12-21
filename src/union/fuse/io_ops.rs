@@ -5,6 +5,7 @@ use super::support::*;
 use super::{OpenFile, PoolFs, TTL};
 use crate::catalog::{
     CatalogNode, NodeKind, all_nodes, file_delete, file_upsert, node_delete, node_upsert,
+    nodes_by_inode,
 };
 use crate::union::{Layout, child};
 use fuser::{
@@ -17,7 +18,8 @@ use std::fs::{self, Metadata, OpenOptions, Permissions};
 use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::symlink;
-use std::os::unix::fs::{DirBuilderExt, FileExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::SystemTime;
@@ -553,6 +555,53 @@ impl PoolFs {
         }
     }
 
+    pub(super) fn fallocate_inner(
+        &mut self,
+        _: &Request<'_>,
+        _: u64,
+        fh: u64,
+        offset: i64,
+        length: i64,
+        mode: i32,
+        reply: ReplyEmpty,
+    ) {
+        if self.layout.read_only {
+            return reply.error(libc::EROFS);
+        }
+        if offset < 0 || length <= 0 {
+            return reply.error(libc::EINVAL);
+        }
+        let Some(open) = self.open_file(fh) else {
+            return reply.error(libc::EBADF);
+        };
+        let file = open.file.clone();
+        let serial = open.serial.clone();
+        let relative = open.relative.clone();
+        let branch_path = self.layout.branch_path(open.branch, &relative);
+        let result = self.catalog.with_transaction(|tx| -> anyhow::Result<()> {
+            // SAFETY: file is a live file descriptor owned by the open handle.
+            let result = unsafe { libc::fallocate(file.as_raw_fd(), mode, offset, length) };
+            if result != 0 {
+                return Err(fuse_err(io_error(&io::Error::last_os_error())));
+            }
+            let metadata = file
+                .metadata()
+                .map_err(|error| fuse_err(io_error(&error)))?;
+            store_file(tx, &serial, &relative, &branch_path, &metadata)?;
+            Ok(())
+        });
+        match result {
+            Ok(()) => {
+                if let Some(open) = self.files.lock().unwrap().get_mut(&fh) {
+                    open.written = true;
+                }
+                self.refresh_snapshot(&serial);
+                reply.ok();
+            }
+            Err(error) => reply.error(code_of(&error)),
+        }
+    }
+
     pub(super) fn mkdir_inner(
         &mut self,
         _: &Request<'_>,
@@ -613,6 +662,7 @@ impl PoolFs {
             }
         };
         self.log_show_placement(branch, &relative);
+        self.refresh_snapshot(&serial);
         let ino = self.inodes.id(&relative);
         reply.entry(&TTL, &Self::node_attr(&node, ino), 0);
     }
@@ -664,6 +714,7 @@ impl PoolFs {
             }
         };
         self.log_show_placement(branch, &relative);
+        self.refresh_snapshot(&serial);
         let ino = self.inodes.id(&relative);
         reply.entry(&TTL, &Self::node_attr(&node, ino), 0);
     }
@@ -775,6 +826,7 @@ impl PoolFs {
             Ok(node) => node,
             Err(error) => return reply.error(code_of(&error)),
         };
+        self.refresh_snapshot(&serial);
         let ino = self.inodes.id(&destination);
         reply.entry(&TTL, &Self::node_attr(&new_node, ino), 0);
     }
@@ -804,13 +856,29 @@ impl PoolFs {
         let mapped_for_tx = mapped.clone();
         let result = self.catalog.with_transaction(|tx| -> anyhow::Result<()> {
             let path = layout.branch_path(branch, &mapped_for_tx);
+            let metadata =
+                fs::symlink_metadata(&path).map_err(|error| fuse_err(io_error(&error)))?;
+            let inode = metadata.ino();
             fs::remove_file(&path).map_err(|error| fuse_err(io_error(&error)))?;
             node_delete(tx, &serial, &mapped_for_tx)?;
             file_delete(tx, &serial, &mapped_for_tx)?;
+            for sibling in nodes_by_inode(tx, &serial, inode)? {
+                if sibling.path == mapped_for_tx {
+                    continue;
+                }
+                let sibling_path = layout.branch_path(branch, &sibling.path);
+                if let Ok(metadata) = fs::symlink_metadata(&sibling_path) {
+                    let node = CatalogNode::from_metadata(&sibling.path, &metadata, None);
+                    node_upsert(tx, &serial, &node)?;
+                }
+            }
             Ok(())
         });
         match result {
-            Ok(()) => reply.ok(),
+            Ok(()) => {
+                self.refresh_snapshot(&serial);
+                reply.ok();
+            }
             Err(error) => reply.error(code_of(&error)),
         }
     }
@@ -845,7 +913,10 @@ impl PoolFs {
             Ok(())
         });
         match result {
-            Ok(()) => reply.ok(),
+            Ok(()) => {
+                self.refresh_snapshot(&serial);
+                reply.ok();
+            }
             Err(error) => reply.error(code_of(&error)),
         }
     }
@@ -966,6 +1037,7 @@ impl PoolFs {
                 if node.kind == NodeKind::Directory {
                     self.log_show_placement(branch, &destination);
                 }
+                self.refresh_snapshot(&serial);
                 reply.ok();
             }
             Err(error) => reply.error(code_of(&error)),
