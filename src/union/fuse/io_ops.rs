@@ -11,8 +11,9 @@ use std::ffi::{CString, OsStr};
 use std::fs::{self, OpenOptions, Permissions};
 use std::io;
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::symlink;
 use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 const DIRECT_IO: u32 = fuser::consts::FOPEN_DIRECT_IO;
@@ -380,6 +381,44 @@ impl PoolFs {
         let ino = self.inodes.id(&relative);
         let attr = self.metadata_attr(&metadata, ino);
         reply.entry(&TTL, &attr, 0);
+    }
+
+    pub(super) fn symlink_inner(&mut self, parent: u64, name: &OsStr, target: &Path, reply: ReplyEntry) {
+        if self.layout.read_only {
+            return reply.error(libc::EROFS);
+        }
+        let Some(relative) = self.inodes.path(parent).and_then(|path| child(path, name)) else {
+            return reply.error(libc::ENOENT);
+        };
+        if self.layout.hidden_root_name(&relative) {
+            return reply.error(libc::EACCES);
+        }
+        match self.find_metadata(&relative) {
+            Ok(_) => return reply.error(libc::EEXIST),
+            Err(libc::ENOENT) => {}
+            Err(code) => return reply.error(code),
+        }
+        if let Err(code) = self.check_parent_directory(&relative) {
+            return reply.error(code);
+        }
+        let (branch, mapped) = match self.destination_branch(&relative) {
+            Ok(destination) => destination,
+            Err(code) => return reply.error(code),
+        };
+        if let Err(code) = self.ensure_parent_dirs(branch, &mapped) {
+            return reply.error(code);
+        }
+        let path = self.layout.branch_path(branch, &mapped);
+        if let Err(error) = symlink(target, &path) {
+            return reply.error(io_error(&error));
+        }
+        self.invalidate(branch);
+        let metadata = match fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(error) => return reply.error(io_error(&error)),
+        };
+        let ino = self.inodes.id(&relative);
+        reply.entry(&TTL, &self.metadata_attr(&metadata, ino), 0);
     }
 
     pub(super) fn unlink_inner(&mut self, _: &Request<'_>, parent: u64, name: &OsStr, reply: ReplyEmpty) {
