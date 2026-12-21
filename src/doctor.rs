@@ -164,7 +164,7 @@ pub(crate) fn checks_with(
         Ok(mounts) => Some(mounts),
         Err(error) => {
             checks.push(Check::new(
-                format!("mount table: unreadable ({error})"),
+                format!("mount table: unreadable ({})", one_line(&error.to_string())),
                 Level::Fail,
             ));
             None
@@ -176,7 +176,10 @@ pub(crate) fn checks_with(
     let disks = match disks {
         Ok(disks) => Some(disks),
         Err(error) => {
-            checks.push(Check::new(format!("disks: unavailable ({error})"), Level::Fail));
+            checks.push(Check::new(
+                format!("disks: unavailable ({})", one_line(&error.to_string())),
+                Level::Fail,
+            ));
             None
         }
     };
@@ -188,7 +191,12 @@ pub(crate) fn checks_with(
             Ok(disk) => disk,
             Err(error) => {
                 checks.push(Check::new(
-                    format!("disk {} ({}): match error ({error})", drive.name, drive.serial),
+                    format!(
+                        "disk {} ({}): match error ({})",
+                        drive.name,
+                        drive.serial,
+                        one_line(&error.to_string())
+                    ),
                     Level::Fail,
                 ));
                 continue;
@@ -292,7 +300,11 @@ fn load_config(config_path: &Path, checks: &mut Vec<Check>) -> Option<Pool> {
         Ok(text) => text,
         Err(error) => {
             checks.push(Check::new(
-                format!("config {}: unreadable ({error})", config_path.display()),
+                format!(
+                    "config {}: unreadable ({})",
+                    config_path.display(),
+                    one_line(&error.to_string())
+                ),
                 Level::Fail,
             ));
             return None;
@@ -316,12 +328,7 @@ fn load_config(config_path: &Path, checks: &mut Vec<Check>) -> Option<Pool> {
                     .count()
                     + 1
             });
-            let detail = error
-                .to_string()
-                .lines()
-                .next()
-                .unwrap_or("invalid config")
-                .to_owned();
+            let detail = one_line(error.to_string().lines().next().unwrap_or("invalid config"));
             let message = match line {
                 Some(line) => format!(
                     "config {}: parse error at line {line}: {detail}",
@@ -382,7 +389,7 @@ fn mergerfs_checks(
         }
         Err(error) => {
             checks.push(Check::new(
-                format!("mergerfs unit: status unknown ({error})"),
+                format!("mergerfs unit: status unknown ({})", one_line(&error.to_string())),
                 Level::Warn,
             ));
         }
@@ -403,7 +410,7 @@ impl SmartVerdict {
             Self::Passed => "PASSED".into(),
             Self::Failed => "FAILED".into(),
             Self::Skipped => "skipped (disk sleeping)".into(),
-            Self::Unknown(detail) => format!("unknown ({detail})"),
+            Self::Unknown(detail) => format!("unknown ({})", one_line(detail)),
         }
     }
 }
@@ -455,6 +462,10 @@ fn smart_verdict(disk: &Block, spin: Spin, program: PathBuf) -> SmartVerdict {
             String::from_utf8_lossy(&output.stderr).trim()
         ))
     }
+}
+
+fn one_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 fn is_pool_mount(mount: &Mount) -> bool {
