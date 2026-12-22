@@ -1197,6 +1197,7 @@ dependencies = [
  "eframe",
  "hddctl",
  "image",
+ "serde_json",
  "tempfile",
  "toml_edit 0.22.27",
 ]

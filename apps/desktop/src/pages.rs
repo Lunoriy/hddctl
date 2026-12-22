@@ -1,4 +1,5 @@
 use super::*;
+use hddctl::dashboard::DiskRow;
 use hddctl::{
     catalog::CountSource,
     dashboard::{HISTORY, Heat},
@@ -85,120 +86,15 @@ impl Desktop {
     pub(super) fn content(&mut self, ui: &mut Ui) {
         match self.page {
             Page::Pool => self.dashboard(ui),
+            Page::Drives => self.drives(ui),
+            Page::Counts => self.counts(ui),
             Page::Library => self.library(ui),
-            Page::Audit => self.audit(ui),
+            Page::Audit | Page::Missing => self.audit(ui),
             Page::Wake => self.plans(ui),
             Page::Maintenance => self.maintenance(ui),
             Page::Migration => self.migration(ui),
             Page::Encryption => self.encryption(ui),
-            Page::Settings => self.settings(ui),
-        }
-    }
-
-    fn dashboard(&mut self, ui: &mut Ui) {
-        let Some(pool) = &self.pool else { return };
-        let mut sample = false;
-        glass(ui, |ui| {
-            ui.horizontal_wrapped(|ui|{
-                headline(ui,pool.merged.display().to_string());
-                ui.with_layout(Layout::right_to_left(Align::Center),|ui|{
-                    sample = ui.add_enabled(self.action.is_none(),Button::new("Sample SMART"))
-                        .on_hover_text("Checks awake drives, records samples and may send configured ntfy alerts").clicked();
-                });
-            });
-            if let Some(e) = &self.disk_error {
-                report(ui, &format!("Disk poll failed · {e}"));
-            }
-            if let Some(live) = &self.live {
-                let awake = live.rows.iter().filter(|d| d.spin == Spin::Active).count();
-                let asleep = live.rows.iter().filter(|d| d.spin == Spin::Standby).count();
-                caption(
-                    ui,
-                    format!(
-                        "{} DISKS    {} AWAKE    {} ASLEEP    {} UNKNOWN OR MISSING",
-                        live.rows.len(),
-                        awake,
-                        asleep,
-                        live.rows.len() - awake - asleep
-                    ),
-                );
-                ui.separator();
-                ui.horizontal_wrapped(|ui| {
-                    caption(ui, "CURRENT READ");
-                    ui.label(&live.activity);
-                });
-            } else if self.disk_error.is_none() {
-                caption(ui, "Reading disk inventory…");
-            }
-        });
-        if let Some(live) = &self.live {
-            let age = live.at.elapsed().as_secs();
-            if age > 5 || self.disk_error.is_some() {
-                ui.label(format!("Last successful reading · {age} s ago"));
-            }
-            if live.rows.is_empty() {
-                ui.label("No drives configured. Add [[drives]] in Settings.");
-            } else {
-                caption(
-                    ui,
-                    format!(
-                        "I/O   /   {}   ·   3 MIN HISTORY   ·   BYTES PER SAMPLE",
-                        live.heat.source.label()
-                    ),
-                );
-            }
-            for row in &live.rows {
-                glass(ui, |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        let state = match row.spin {
-                            Spin::Active => "Awake",
-                            Spin::Standby => "Asleep",
-                            Spin::Unknown => "Unknown",
-                            Spin::Missing => "Missing",
-                        };
-                        let awake = row.spin == Spin::Active;
-                        Frame::new()
-                            .fill(if awake { WHITE } else { INK })
-                            .inner_margin(Margin::symmetric(10, 4))
-                            .corner_radius(12)
-                            .show(ui, |ui| {
-                                ui.label(RichText::new(state).size(13.).color(if awake {
-                                    INK
-                                } else {
-                                    WHITE
-                                }));
-                            });
-                        headline(ui, &row.name);
-                        caption(ui, &row.serial);
-                        if row.cold {
-                            ui.label("Cold shelf");
-                        }
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            let free = row.free.map_or_else(|| "—".into(), size);
-                            let temp = row.temperature.map_or_else(
-                                || "—".into(),
-                                |v| format!("{:.1} °C", v as f64 / 1000.),
-                            );
-                            let cached = |yes| if yes { " (cached)" } else { "" };
-                            ui.monospace(format!(
-                                "{temp}{}    {free} free{}",
-                                cached(row.temperature.is_some() && row.spin == Spin::Standby),
-                                cached(row.cached)
-                            ));
-                        });
-                    });
-                    ui.spacing_mut().item_spacing.y = 4.;
-                    heat_strip(ui, &live.heat, &row.serial, true);
-                    heat_strip(ui, &live.heat, &row.serial, false);
-                    ui.add_space(5.);
-                    if let Some(smart) = live.smart.get(&row.serial) {
-                        caption(ui, format!("SMART  /  {smart}"));
-                    }
-                });
-            }
-        }
-        if sample {
-            self.start(ui.ctx(), Action::Sample);
+            Page::Settings | Page::Files => self.settings(ui),
         }
     }
 
@@ -207,7 +103,7 @@ impl Desktop {
             let enter = field(
                 ui,
                 &mut self.filter,
-                "Filter shows or search files and groups",
+                "Search shows or files",
                 &mut self.focus,
                 ui.available_width() - 225.,
             );
@@ -219,6 +115,12 @@ impl Desktop {
                 self.request(Some(Query::Shows));
             }
         });
+        if ui
+            .add_enabled(self.action.is_none(), Button::new("Update my shows"))
+            .clicked()
+        {
+            self.start(ui.ctx(), Action::UpdateShows);
+        }
         let mut files = None;
         let mut counts = None;
         let mut wake = None;
@@ -226,7 +128,18 @@ impl Desktop {
             Some(Data::Shows(shows)) => {
                 let filter = names::show_key(&self.filter);
                 let selected: Vec<_> = shows.iter().filter(|s| s.key.contains(&filter)).collect();
-                caption(ui, format!("{} SHOWS   /   LOCAL CATALOG", selected.len()));
+                if shows.is_empty() {
+                    status(
+                        ui,
+                        Icon::Library,
+                        "Your show list is empty",
+                        "Connect your drives and choose Update my shows to start browsing.",
+                    );
+                } else if selected.is_empty() {
+                    ui.label("No shows match that name.");
+                } else {
+                    caption(ui, summary::quantity(selected.len() as u64, "show"));
+                }
                 for show in selected.iter().take(self.limit) {
                     glass(ui, |ui| {
                         headline(ui, &show.show);
@@ -234,20 +147,20 @@ impl Desktop {
                             if ui.button("Files").clicked() {
                                 files = Some(show.show.clone());
                             }
-                            if ui.button("Counts").clicked() {
+                            if ui.button("Episode counts").clicked() {
                                 counts = Some((
                                     show.show.clone(),
                                     show.seasons.first().copied().unwrap_or(1),
                                 ));
                             }
-                            if ui.button("Wake preview").clicked() {
+                            if ui.button("Find drive").clicked() {
                                 wake = Some(show.show.clone());
                             }
                             caption(
                                 ui,
                                 show.seasons
                                     .iter()
-                                    .map(|s| format!("S{s:02}"))
+                                    .map(|s| format!("Season {s}"))
                                     .collect::<Vec<_>>()
                                     .join(" · "),
                             );
@@ -258,7 +171,7 @@ impl Desktop {
             }
             Some(Data::Files(hits)) => {
                 if let Some(Query::Files(query)) = &self.query {
-                    caption(ui, format!("{} FILES   /   {query}", hits.len()));
+                    caption(ui, format!("{} files matching {query}", hits.len()));
                 }
                 for hit in hits.iter().take(self.limit) {
                     glass(ui, |ui| {
@@ -275,7 +188,14 @@ impl Desktop {
                                 hit.group.as_deref().unwrap_or_default()
                             ),
                         );
-                        report(ui, &hit.path.to_string_lossy());
+                        ui.label(
+                            hit.path
+                                .file_name()
+                                .unwrap_or_default()
+                                .to_string_lossy()
+                                .as_ref(),
+                        );
+                        details(ui, &hit.path.to_string_lossy());
                     });
                 }
                 more(ui, hits.len(), &mut self.limit);
@@ -298,58 +218,8 @@ impl Desktop {
     fn count_form(&mut self, title: String, season: u32) {
         self.title = title;
         self.season = season;
-        self.section = Section::Counts;
-        self.go(Page::Audit);
+        self.go(Page::Counts);
         self.prefill_count = true;
-    }
-
-    fn audit(&mut self, ui: &mut Ui) {
-        ui.horizontal_wrapped(|ui| {
-            for section in Section::ALL {
-                if ui
-                    .selectable_label(self.section == section, format!("{section:?}"))
-                    .clicked()
-                {
-                    self.section = section;
-                    self.go(Page::Audit);
-                }
-            }
-        });
-        if self.section == Section::Counts {
-            self.counts(ui);
-            return;
-        }
-        field(
-            ui,
-            &mut self.filter,
-            "Filter findings by show",
-            &mut self.focus,
-            ui.available_width() - 24.,
-        );
-        let mut selected = None;
-        if let Some(Data::Findings { notices, shows }) = &self.data {
-            report(ui, notices);
-            let filter = names::show_key(&self.filter);
-            let matches: Vec<_> = shows
-                .iter()
-                .filter(|(name, _)| names::show_key(name).contains(&filter))
-                .collect();
-            caption(ui, format!("{} SHOWS WITH FINDINGS", matches.len()));
-            for (name, details) in matches.iter().take(self.limit) {
-                glass(ui, |ui| {
-                    headline(ui, name);
-                    report(ui, details);
-                    if self.section == Section::Missing && ui.button("Set expected count").clicked()
-                    {
-                        selected = Some(name.clone());
-                    }
-                });
-            }
-            more(ui, matches.len(), &mut self.limit);
-        }
-        if let Some(name) = selected {
-            self.count_form(name, 1);
-        }
     }
 
     fn counts(&mut self, ui: &mut Ui) {
@@ -374,7 +244,7 @@ impl Desktop {
                 if ui
                     .add_enabled(
                         self.action.is_none() && !self.title.trim().is_empty(),
-                        primary("Set manual count"),
+                        primary("Save episode count"),
                     )
                     .clicked()
                 {
@@ -389,10 +259,12 @@ impl Desktop {
                 }
             });
             ui.separator();
-            ui.label("AniList looks up cataloged titles online. Manual counts take priority.");
+            ui.label(
+                "AniList can look up episode totals online. Your own counts always take priority.",
+            );
             ui.horizontal_wrapped(|ui| {
                 if ui
-                    .add_enabled(self.action.is_none(), Button::new("Preview AniList sync"))
+                    .add_enabled(self.action.is_none(), Button::new("Look up on AniList"))
                     .clicked()
                 {
                     self.start(ui.ctx(), Action::AniList { apply: false });
@@ -400,7 +272,7 @@ impl Desktop {
                 if ui
                     .add_enabled(
                         self.action.is_none() && self.anilist_preview,
-                        Button::new("Apply AniList sync"),
+                        Button::new("Use AniList counts"),
                     )
                     .clicked()
                 {
@@ -410,14 +282,14 @@ impl Desktop {
         });
         if let Some(Data::Counts(entries, gaps)) = &self.data {
             glass(ui, |ui| {
-                headline(ui, "Episode gaps");
-                report(ui, gaps);
+                headline(ui, "Compare your episodes with saved totals");
+                details(ui, gaps);
             });
-            caption(ui, format!("EXPECTED COUNTS   /   {}", entries.len()));
+            caption(ui, format!("Saved counts · {}", entries.len()));
             for entry in entries.iter().take(self.limit) {
                 ui.horizontal_wrapped(|ui| {
                     let source = match entry.source {
-                        CountSource::Manual => "Manual",
+                        CountSource::Manual => "You",
                         CountSource::Anilist => "AniList",
                     };
                     if ui.button("Edit").clicked() {
@@ -426,7 +298,7 @@ impl Desktop {
                         self.episodes = entry.episodes;
                     }
                     ui.label(format!(
-                        "{}  S{:02}  ·  {} episodes  ·  {source}",
+                        "{}  ·  Season {}  ·  {} episodes  ·  {source}",
                         entry.show, entry.season, entry.episodes
                     ));
                 });
@@ -434,67 +306,457 @@ impl Desktop {
             more(ui, entries.len(), &mut self.limit);
         }
     }
-    fn plans(&mut self, ui: &mut Ui) {
-        glass(ui, |ui| {
-            headline(ui, "Wake by show");
-            ui.label("Previewing may probe disks. Only Wake applies the selected plan.");
-            ui.horizontal(|ui| {
-                let previous = self.wake.clone();
-                let enter = field(
-                    ui,
-                    &mut self.wake,
-                    "Cataloged show title",
-                    &mut self.focus,
-                    ui.available_width() - 180.,
-                );
-                if previous != self.wake {
-                    self.request(None);
-                }
-                if (ui.button("Preview wake").clicked() || enter) && !self.wake.trim().is_empty() {
-                    self.request(Some(Query::Wake(self.wake.clone())));
-                }
+
+    fn dashboard(&mut self, ui: &mut Ui) {
+        if let Some(error) = &self.disk_error {
+            problem(
+                ui,
+                &Message::error("Couldn’t check your drives", error.clone()),
+            );
+        } else if let Some(live) = &self.live {
+            let (ok, title, body) = if live.at.elapsed().as_secs() > 6 {
+                (
+                    false,
+                    "Waiting for a fresh reading".into(),
+                    "The information below may be out of date.".into(),
+                )
+            } else {
+                summary::overview(live)
+            };
+            let awake = live.rows.iter().filter(|r| r.spin == Spin::Active).count();
+            let sleeping = live.rows.iter().filter(|r| r.spin == Spin::Standby).count();
+            let mut drives = false;
+            glass(ui, |ui| {
+                ui.add_space(10.);
+                ui.vertical_centered(|ui| {
+                    let (r, _) = ui.allocate_exact_size(Vec2::splat(88.), Sense::hover());
+                    for (radius, alpha) in [(44., 10), (36., 18), (29., 31)] {
+                        ui.painter().circle_filled(
+                            r.center(),
+                            radius,
+                            Color32::from_white_alpha(alpha),
+                        );
+                    }
+                    icon(
+                        ui.painter(),
+                        r.center(),
+                        18.,
+                        if ok { Icon::Check } else { Icon::Alert },
+                        WHITE,
+                    );
+                    ui.label(RichText::new(title).size(30.).strong());
+                    caption(ui, body);
+                    ui.add_space(3.);
+                    drives = ui.add(primary("View my drives")).clicked();
+                });
+                ui.add_space(8.);
+                ui.separator();
+                ui.columns(3, |cols| {
+                    for (col, (value, label)) in cols.iter_mut().zip([
+                        (live.rows.len(), "Total drives"),
+                        (awake, "Awake"),
+                        (sleeping, "Asleep"),
+                    ]) {
+                        col.vertical_centered(|ui| {
+                            ui.label(RichText::new(value.to_string()).size(23.));
+                            caption(ui, label);
+                        });
+                    }
+                });
             });
-        });
-        if ui.button("Preview full pool plan").clicked() {
-            self.request(Some(Query::Plan));
+            if drives {
+                self.go(Page::Drives);
+                return;
+            }
+        } else {
+            status(
+                ui,
+                Icon::Drives,
+                "Checking your drives",
+                "This usually takes a few seconds.",
+            );
         }
+        ui.add_space(4.);
+        headline(ui, "Quick actions");
+        glass(ui, |ui| {
+            if nav(ui, "Check my library", Icon::Check, false, false).clicked() {
+                self.ask_library();
+            }
+            if nav(ui, "Find missing episodes", Icon::Search, false, false).clicked() {
+                self.ask_check(
+                    Query::Audit(Section::Missing),
+                    "Find missing episodes",
+                    "Compare the saved episode list with your season totals. Your drives can stay asleep.",
+                );
+            }
+            self.add_disk_button(ui);
+        });
+    }
+
+    fn drives(&mut self, ui: &mut Ui) {
         let mut action = None;
-        match &self.data {
-            Some(Data::Wake(preview)) => glass(ui, |ui| {
-                headline(ui, format!("{}   /   {}", preview.title, preview.name));
-                caption(ui, &preview.serial);
-                report(ui, &preview.plan.to_string());
-                if ui
-                    .add_enabled(
-                        self.action.is_none(),
-                        primary(&format!("Wake {}", preview.name)),
-                    )
-                    .clicked()
-                {
-                    action = Some(Action::Wake(preview.clone()));
-                }
-            }),
-            Some(Data::Text(text)) => glass(ui, |ui| {
-                caption(ui, "POOL PLAN   /   PREVIEW ONLY");
-                report(ui, text);
-            }),
-            _ => (),
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .add_enabled(self.action.is_none(), primary("Check drive health"))
+                .clicked()
+            {
+                action = Some(Action::Sample);
+            }
+            help(
+                ui,
+                "SMART is a built-in health report. Sleeping drives keep earlier readings.",
+            );
+        });
+        if let Some(error) = &self.disk_error {
+            problem(
+                ui,
+                &Message::error("Couldn’t refresh your drives", error.clone()),
+            );
+        }
+        if let Some(live) = &self.live {
+            if live.at.elapsed().as_secs() > 6 {
+                ui.label("Showing an older reading while we wait for an update.");
+            }
+            for row in &live.rows {
+                ui.push_id(&row.serial, |ui| {
+                    glass(ui, |ui| {
+                        if self.drive_card(ui, live, row) {
+                            action = Some(Action::Drive(row.name.clone()));
+                        }
+                    });
+                });
+            }
+            glass(ui, |ui| {
+                headline(ui, "Recent activity");
+                let current = match live.activity.as_str() {
+                    "Merged view is unmounted." => "The library folder is offline.",
+                    "No recent reads." => "No recent playback.",
+                    s if s.starts_with("Read tracking unavailable") => {
+                        "Can’t see which files are in use."
+                    }
+                    s => s,
+                };
+                ui.label(current);
+                ui.collapsing("Details", |ui| {
+                    if let Some(pool) = &self.pool {
+                        caption(ui, "Library folder");
+                        report(ui, &pool.merged.to_string_lossy());
+                    }
+                    if current != live.activity {
+                        report(ui, &live.activity);
+                    }
+                });
+            });
         }
         if let Some(action) = action {
             self.start(ui.ctx(), action);
         }
     }
 
+    fn drive_card(&self, ui: &mut Ui, live: &Live, row: &DiskRow) -> bool {
+        let mut wake = false;
+
+        let state = match row.spin {
+            Spin::Active => "Awake",
+            Spin::Standby => "Asleep",
+            Spin::Unknown => "Status unknown",
+            Spin::Missing => "Disconnected",
+        };
+        let smart = live.smart.get(&row.serial).map(String::as_str);
+        ui.horizontal(|ui| {
+            symbol(
+                ui,
+                if row.spin == Spin::Missing {
+                    Icon::Alert
+                } else {
+                    Icon::Drives
+                },
+            );
+            ui.vertical(|ui| {
+                headline(ui, format!("{}   ·   {state}", row.name));
+                caption(ui, summary::health(smart));
+            });
+        });
+        ui.horizontal_wrapped(|ui| {
+            if let Some(temp) = row.temperature {
+                ui.label(format!(
+                    "{:.1} °C{}",
+                    temp as f64 / 1000.,
+                    if row.spin == Spin::Standby {
+                        " last recorded"
+                    } else {
+                        ""
+                    }
+                ));
+            }
+            if let Some(space) = row.free {
+                ui.label(format!(
+                    "{} free{}",
+                    size(space),
+                    if row.cached { " last recorded" } else { "" }
+                ));
+            }
+            if row.cold {
+                ui.label("Set aside to save power");
+            }
+            if row.spin == Spin::Missing {
+                caption(ui, "Check the drive’s power and cable before trying again.");
+            } else if row.spin != Spin::Active || row.free.is_none() {
+                wake = ui
+                    .add_enabled(self.action.is_none(), Button::new("Wake this drive"))
+                    .clicked();
+            }
+        });
+        ui.collapsing("Details", |ui| {
+            caption(ui, format!("Serial number · {}", row.serial));
+            if let Some(d) = self.pool.as_ref().and_then(|p| p.drive(&row.name).ok()) {
+                ui.label(d.mount.display().to_string());
+            }
+            if let Some(text) = smart {
+                ui.label("Latest SMART health report");
+                report(ui, text);
+            }
+            ui.horizontal_wrapped(|ui| {
+                caption(
+                    ui,
+                    format!("Activity over 3 minutes · {}", live.heat.source.label()),
+                );
+                help(
+                    ui,
+                    "Taller bars mean more data was read or written. Hover for amounts.",
+                );
+            });
+            heat_strip(ui, &live.heat, &row.serial, true);
+            heat_strip(ui, &live.heat, &row.serial, false);
+        });
+        wake
+    }
+
+    fn ask_library(&mut self) {
+        self.ask_check(
+            Query::Audit(Section::All),
+            "Check my library",
+            "Check saved shows for missing episodes, extra copies and playback problems. \
+             No files will change.",
+        );
+    }
+
+    fn audit(&mut self, ui: &mut Ui) {
+        if self.page == Page::Audit {
+            if self.query.is_none() {
+                glass(ui, |ui| {
+                    headline(ui, "Is anything missing or hard to play?");
+                    ui.label("We can check your saved show list while your drives sleep.");
+                    if ui.add(primary("Check my library")).clicked() {
+                        self.ask_library();
+                    }
+                });
+                return;
+            }
+            ui.horizontal_wrapped(|ui| {
+                for (section, name) in Section::CHECKS.into_iter().zip([
+                    "All issues",
+                    "Missing episodes",
+                    "Extra copies",
+                    "Playback issues",
+                    "Compare quality",
+                    "Space used",
+                ]) {
+                    if ui
+                        .selectable_label(self.query == Some(Query::Audit(section)), name)
+                        .clicked()
+                    {
+                        self.filter.clear();
+                        self.request(Some(Query::Audit(section)));
+                    }
+                }
+            });
+        } else {
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("Edit episode counts").clicked() {
+                    self.go(Page::Counts);
+                }
+                help(
+                    ui,
+                    "Add a season’s total to find missing episodes at the end of a season.",
+                );
+            });
+        }
+        let mut selected = None;
+        if let Some(Data::Findings { shows, notices }) = &self.data {
+            let missing: u64 = shows.iter().map(|s| s.missing).sum();
+            let unscanned = notices.contains("[no catalog scan]");
+            let missing_only = self.query == Some(Query::Audit(Section::Missing));
+            let summary = if missing_only && missing > 0 {
+                let affected: Vec<_> = shows.iter().filter(|s| s.missing > 0).collect();
+                let location = if affected.len() == 1 {
+                    affected[0].name.clone()
+                } else {
+                    summary::quantity(affected.len() as u64, "show")
+                };
+                format!(
+                    "{} missing in {location}",
+                    summary::quantity(missing, "episode")
+                )
+            } else if shows.is_empty() && unscanned {
+                "Some drives haven’t been checked yet".into()
+            } else if missing_only {
+                "No missing episodes found".into()
+            } else if shows.is_empty() {
+                "No issues found in the saved list".into()
+            } else if self.query == Some(Query::Audit(Section::Storage)) {
+                format!(
+                    "Space used by {}",
+                    summary::quantity(shows.len() as u64, "show")
+                )
+            } else {
+                format!("Review {}", summary::quantity(shows.len() as u64, "show"))
+            };
+            glass(ui, |ui| {
+                headline(ui, summary);
+                if unscanned {
+                    ui.label("Some drives have no saved list. Connect them and choose Update my shows in Library.");
+                } else {
+                    caption(
+                        ui,
+                        "Based on your saved show list. Your files haven’t changed.",
+                    );
+                }
+                details(ui, notices);
+            });
+            if !shows.is_empty() {
+                field(
+                    ui,
+                    &mut self.filter,
+                    "Filter by show",
+                    &mut self.focus,
+                    ui.available_width() - 24.,
+                );
+                let filter = names::show_key(&self.filter);
+                let found: Vec<_> = shows
+                    .iter()
+                    .filter(|s| names::show_key(&s.name).contains(&filter))
+                    .collect();
+                for item in found.iter().take(self.limit) {
+                    ui.push_id(&item.name, |ui| {
+                        glass(ui, |ui| {
+                            headline(ui, &item.name);
+                            ui.label(&item.description);
+                            if let Some(season) = item.season
+                                && ui.button("Edit episode count").clicked()
+                            {
+                                selected = Some((item.name.clone(), season));
+                            }
+                            details(ui, &item.details);
+                        })
+                    });
+                }
+                if found.is_empty() {
+                    ui.label("No shows match that name.");
+                }
+                more(ui, found.len(), &mut self.limit);
+            }
+        }
+        if let Some((title, season)) = selected {
+            self.count_form(title, season);
+        }
+    }
+
+    fn plans(&mut self, ui: &mut Ui) {
+        glass(ui, |ui| {
+            headline(ui, "Which show do you want to watch?");
+            caption(
+                ui,
+                "Looking for a drive may wake it. You’ll review the choice before opening its folder.",
+            );
+            ui.horizontal_wrapped(|ui| {
+                let previous = self.wake.clone();
+                let enter = field(
+                    ui,
+                    &mut self.wake,
+                    "Show title",
+                    &mut self.focus,
+                    ui.available_width() - 175.,
+                );
+                if self.wake != previous {
+                    self.request(None);
+                }
+                if (ui.add(primary("Find drive")).clicked() || enter)
+                    && !self.wake.trim().is_empty()
+                {
+                    self.request(Some(Query::Wake(self.wake.clone())));
+                }
+            });
+        });
+        let mut wake = None;
+        if let Some(Data::Wake(preview)) = &self.data {
+            glass(ui, |ui| {
+                headline(ui, format!("{} is on {}", preview.title, preview.name));
+                if ui
+                    .add_enabled(self.action.is_none(), primary("Wake this drive"))
+                    .clicked()
+                {
+                    wake = Some(preview.clone());
+                }
+                details(
+                    ui,
+                    &format!("Serial number · {}\n{}", preview.serial, preview.plan),
+                );
+            });
+        }
+        if let Some(preview) = wake {
+            self.start(ui.ctx(), Action::Wake(preview));
+        }
+        if ui.button("Preview all drive changes").clicked() {
+            self.ask_check(
+                Query::Plan,
+                "Preview drive changes",
+                "Checking the drives may wake them. This only shows what hddctl would change.",
+            );
+        }
+        if let Some(Data::Plan(text, count)) = &self.data {
+            glass(ui, |ui| {
+                if text.lines().any(|l| l.starts_with("Blocked:")) {
+                    headline(ui, "Some changes are blocked");
+                } else {
+                    headline(
+                        ui,
+                        format!("{} planned", summary::quantity(*count as u64, "step")),
+                    );
+                }
+                ui.label("No changes made. Review the details for any drives that need attention.");
+                details(ui, text);
+            });
+        }
+    }
     fn maintenance(&mut self, ui: &mut Ui) {
         let Some(pool) = &self.pool else { return };
         if let Some(Data::Maintenance { scrub, cache }) = &self.data {
             glass(ui, |ui| {
-                headline(ui, scrub);
+                let state = if scrub.starts_with("Scrub: inactive") {
+                    "No file check is running"
+                } else if scrub.starts_with("Scrub: paused") {
+                    "File checks are paused"
+                } else if scrub.starts_with("Scrub: ready") {
+                    "Ready to check files"
+                } else if scrub.starts_with("Scrub: ") {
+                    "Checking files"
+                } else {
+                    "Couldn’t read the file check status"
+                };
+                headline(ui, state);
                 caption(
                     ui,
                     format!(
-                        "{} MB/s   ·   {} day cycle   ·   {} s idle grace",
-                        pool.scrub.rate_mbps, pool.scrub.cycle_days, pool.scrub.idle_grace_seconds
+                        "Background checks look for changes to your files every {} days and pause during playback.",
+                        pool.scrub.cycle_days
+                    ),
+                );
+                details(
+                    ui,
+                    &format!(
+                        "{scrub}\n{} MB/s limit · {} seconds before resuming",
+                        pool.scrub.rate_mbps, pool.scrub.idle_grace_seconds
                     ),
                 );
             });
@@ -502,55 +764,69 @@ impl Desktop {
                 headline(
                     ui,
                     if pool.binge_cache {
-                        "Binge cache enabled"
+                        "Next episodes are saved for faster playback"
                     } else {
-                        "Binge cache disabled"
+                        "Faster playback is off"
                     },
                 );
-                report(ui, &pool.binge_cache_path.to_string_lossy());
+                caption(
+                    ui,
+                    "When enabled, the background service can save temporary copies of upcoming episodes while a drive is awake.",
+                );
                 let limit = pool.binge_cache_max_bytes;
                 match cache {
                     Ok((count, used)) if pool.binge_cache => {
                         ui.add(
                             ProgressBar::new(*used as f32 / limit as f32)
                                 .fill(WHITE)
-                                .desired_height(6.),
+                                .desired_height(7.),
                         );
                         ui.label(format!(
-                            "{count} episodes   ·   {} of {}",
+                            "{} saved · {} of {}",
+                            summary::quantity(*count as u64, "episode"),
                             size((*used).into()),
                             size(limit.into())
                         ));
                     }
-                    Ok(_) => caption(ui, format!("{} limit", size(limit.into()))),
-                    Err(e) => report(ui, &format!("{e:#}")),
+                    Ok(_) => caption(ui, format!("Space limit · {}", size(limit.into()))),
+                    Err(e) => problem(
+                        ui,
+                        &Message::error("Couldn’t check temporary storage", format!("{e:#}")),
+                    ),
                 }
-                ui.label("The hddctl watcher prefetches episodes from awake drives.");
+                details(ui, &pool.binge_cache_path.to_string_lossy());
             });
-            if ui.button("Edit settings").clicked() {
+            if ui.button("Change preferences").clicked() {
                 self.go(Page::Settings);
             }
         }
     }
 
     fn migration(&mut self, ui: &mut Ui) {
-        ui.horizontal_wrapped(|ui| {
-            if ui
-                .selectable_label(self.query == Some(Query::Journal), "Journal")
-                .clicked()
-            {
-                self.request(Some(Query::Journal));
-            }
-            if ui
-                .selectable_label(self.query == Some(Query::Migration), "Preview migration")
-                .clicked()
-            {
-                self.request(Some(Query::Migration));
-            }
-        });
-        caption(ui, "READ ONLY   /   MERGERFS TO BUILT-IN FUSE");
         if let Some(Data::Text(text)) = &self.data {
-            glass(ui, |ui| report(ui, text));
+            let title = if self.query == Some(Query::Migration) {
+                "Preview ready"
+            } else if text.contains("No migration journal.") {
+                "No previous move found"
+            } else {
+                "Your last library move"
+            };
+            glass(ui, |ui| {
+                headline(ui, title);
+                caption(ui, "You can review the steps here. No files will be moved.");
+                details(ui, text);
+            });
+        }
+        if self.query == Some(Query::Journal) {
+            if ui.add(primary("Preview the move")).clicked() {
+                self.ask_check(
+                    Query::Migration,
+                    "Preview the move",
+                    "See which shows would move. This can take a few minutes.",
+                );
+            }
+        } else if ui.button("Show previous move").clicked() {
+            self.request(Some(Query::Journal));
         }
     }
 
@@ -560,27 +836,52 @@ impl Desktop {
                 headline(
                     ui,
                     if pool.encryption.enabled {
-                        "LUKS2 auto-unlock enabled"
+                        "Automatic unlocking is on"
                     } else {
-                        "LUKS2 auto-unlock disabled"
+                        "Automatic unlocking is off"
                     },
                 );
-                caption(ui, "KEY FILE");
-                report(ui, &pool.encryption.key_file.to_string_lossy());
-                ui.label("Read-only inspection may wake drives to read disk signatures.");
+                caption(
+                    ui,
+                    "Locked drives keep their files private until you unlock them.",
+                );
+                details(
+                    ui,
+                    &format!(
+                        "Unlock key location · {}",
+                        pool.encryption.key_file.display()
+                    ),
+                );
             });
         }
-        if ui.button("Inspect encryption status").clicked() {
-            self.request(Some(Query::Encryption));
+        if ui.add(primary("Check drive protection")).clicked() {
+            self.ask_check(
+                Query::Encryption,
+                "Check drive protection",
+                "This may wake your drives. Locked drives will stay locked.",
+            );
         }
         if let Some(Data::Encryption(rows)) = &self.data {
-            if rows.is_empty() {
-                ui.label("No drives configured.");
-            }
-            for (name, status) in rows {
-                glass(ui, |ui| {
-                    headline(ui, name);
-                    ui.label(status);
+            for (name, text) in rows {
+                let label = if text.starts_with("encrypted yes") {
+                    if text.contains("unlocked yes") {
+                        "Protected and unlocked"
+                    } else {
+                        "Protected and locked"
+                    }
+                } else if text.starts_with("encrypted no") {
+                    "No encryption found"
+                } else {
+                    "Couldn’t check protection"
+                };
+                ui.push_id(name, |ui| {
+                    glass(ui, |ui| {
+                        headline(ui, format!("{name}   ·   {label}"));
+                        if text.contains("key file missing") {
+                            caption(ui, "The file used for automatic unlocking is missing.");
+                        }
+                        details(ui, text);
+                    })
                 });
             }
         }
@@ -588,126 +889,193 @@ impl Desktop {
 
     fn settings(&mut self, ui: &mut Ui) {
         let editable = self.action.is_none();
-        if self.config.is_none() {
+        if self.page == Page::Files {
             glass(ui, |ui| {
-                headline(ui, "Open a pool");
-                ui.label("Enter the path to your hddctl configuration. For a new pool, copy pool.example.toml and set your disk serials first.");
-            });
-        }
-        ui.horizontal(|ui| {
-            let unlocked = editable && !self.dirty();
-            let enter = ui
-                .add_enabled_ui(unlocked, |ui| {
-                    field(
+                headline(ui, "Open settings");
+                ui.horizontal(|ui| {
+                    let enabled = editable && !self.dirty();
+                    let enter = ui
+                        .add_enabled_ui(enabled, |ui| {
+                            field(
+                                ui,
+                                &mut self.path,
+                                "Path to your settings file",
+                                &mut false,
+                                ui.available_width() - 136.,
+                            )
+                        })
+                        .inner;
+                    if ui.add_enabled(enabled, Button::new("Open file")).clicked()
+                        || (enabled && enter)
+                    {
+                        self.open(ui.ctx(), self.path.clone().into());
+                    }
+                });
+                if let Some(e) = &self.config_error {
+                    problem(
                         ui,
-                        &mut self.path,
-                        "Path to pool.toml",
-                        &mut false,
-                        ui.available_width() - 135.,
-                    )
-                })
-                .inner;
-            if ui.add_enabled(unlocked, Button::new("Load file")).clicked() || (unlocked && enter) {
-                self.open(ui.ctx(), self.path.clone().into());
-                self.go(Page::Settings);
+                        &Message::error("Couldn’t open these settings", e.clone()),
+                    );
+                }
+            });
+            if let Some(loaded) = &self.config
+                && self.path != loaded.path.to_string_lossy()
+            {
+                caption(ui, format!("Still using {}", loaded.path.display()));
+                return;
             }
-        });
-        if let Some(error) = &self.config_error {
-            report(ui, error);
+            if self.config.is_none() {
+                if ui.button("Set up a new library").clicked() {
+                    self.wizard = Some(setup::Wizard::new(
+                        ui.ctx(),
+                        self.path.clone().into(),
+                        None,
+                        None,
+                    ));
+                }
+                return;
+            }
         }
-        let Some(config) = &self.config else {
-            return;
-        };
-        if self.path != config.path.to_string_lossy() {
-            caption(ui, format!("Still using {}", config.path.display()));
-            return;
-        }
+        let Some(config) = &self.config else { return };
         let original = config.text.clone();
         let parsed = Pool::from_text(&config.path, &self.draft);
+        let valid = parsed.is_ok();
         ui.add_enabled_ui(editable, |ui| {
-            glass(ui, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    if ui
-                        .add_enabled(self.dirty() && parsed.is_ok(), primary("Save settings"))
-                        .on_hover_text("Ctrl+S")
-                        .clicked()
-                    {
-                        self.start(ui.ctx(), Action::Save(self.draft.clone()));
-                    }
-                    if ui
-                        .add_enabled(self.dirty(), Button::new("Discard edits"))
-                        .clicked()
-                    {
-                        self.draft = original;
-                    }
-                    caption(ui, if self.dirty() { "UNSAVED" } else { "SAVED" });
+            if self.page == Page::Files {
+                glass(ui, |ui| {
+                    headline(ui, "Advanced settings");
+                    caption(
+                        ui,
+                        "Edit the full settings file here. Only save changes you understand.",
+                    );
+                    ui.add(
+                        TextEdit::multiline(&mut self.draft)
+                            .code_editor()
+                            .desired_width(f32::INFINITY)
+                            .desired_rows(10),
+                    );
                 });
-                match parsed {
-                    Ok(pool) => {
+            } else if let Ok(pool) = &parsed {
+                glass(ui, |ui| {
+                    headline(ui, "Playback");
+                    for (label, key, mut value, hint) in [
+                        (
+                            "Save upcoming episodes for faster playback",
+                            "binge_cache",
+                            pool.binge_cache,
+                            "Keeps temporary copies within your storage limit.",
+                        ),
+                        (
+                            "Wake drives before I usually watch",
+                            "habit_spin_up",
+                            pool.habit_spin_up,
+                            "Uses your viewing history to predict when you’ll watch.",
+                        ),
+                        (
+                            "Wake a drive when I open a file",
+                            "fuse.wake_on_open",
+                            pool.fuse.wake_on_open,
+                            "Applies to hddctl’s built-in library folder.",
+                        ),
+                        (
+                            "Prevent edits in the library folder",
+                            "fuse.read_only",
+                            pool.fuse.read_only,
+                            "Makes the built-in library folder read only.",
+                        ),
+                    ] {
                         ui.horizontal_wrapped(|ui| {
-                            for (label, key, mut value) in [
-                                ("Binge cache", "binge_cache", pool.binge_cache),
-                                ("Habit spin-up", "habit_spin_up", pool.habit_spin_up),
-                                (
-                                    "FUSE wake on open",
-                                    "fuse.wake_on_open",
-                                    pool.fuse.wake_on_open,
-                                ),
-                                ("FUSE read only", "fuse.read_only", pool.fuse.read_only),
-                            ] {
-                                if ui.checkbox(&mut value, label).changed() {
-                                    model::edit_value(&mut self.draft, key, value);
-                                }
+                            if ui.checkbox(&mut value, label).changed() {
+                                model::edit_value(&mut self.draft, key, value);
                             }
-                        });
-                        ui.collapsing("Timing and scrub limits", |ui| {
-                            Grid::new("timing").show(ui, |ui| {
-                                for (label, key, mut value) in [
-                                    (
-                                        "Cold shelf after (days)",
-                                        "cold_shelf_days",
-                                        pool.cold_shelf_days,
-                                    ),
-                                    (
-                                        "Habit lead (minutes)",
-                                        "habit_lead_minutes",
-                                        u32::from(pool.habit_lead_minutes),
-                                    ),
-                                    (
-                                        "Wake timeout (s)",
-                                        "fuse.wake_timeout_seconds",
-                                        pool.fuse.wake_timeout_seconds,
-                                    ),
-                                    ("Scrub rate (MB/s)", "scrub.rate_mbps", pool.scrub.rate_mbps),
-                                    (
-                                        "Scrub cycle (days)",
-                                        "scrub.cycle_days",
-                                        pool.scrub.cycle_days,
-                                    ),
-                                    (
-                                        "Idle grace (s)",
-                                        "scrub.idle_grace_seconds",
-                                        pool.scrub.idle_grace_seconds,
-                                    ),
-                                ] {
-                                    ui.label(label);
-                                    if ui.add(DragValue::new(&mut value)).changed() {
-                                        model::edit_value(&mut self.draft, key, i64::from(value));
-                                    }
-                                    ui.end_row();
-                                }
-                            });
+                            help(ui, hint);
                         });
                     }
-                    Err(e) => report(ui, &format!("{e:#}")),
-                }
-                caption(ui, "TOML   /   ALL KEYS");
-                ui.add(
-                    TextEdit::multiline(&mut self.draft)
-                        .code_editor()
-                        .desired_width(f32::INFINITY)
-                        .desired_rows(14),
+                });
+                glass(ui, |ui| {
+                    headline(ui, "Timing and file checks");
+                    for (label, key, mut value, min, max) in [
+                        (
+                            "Set aside unused drives after (days)",
+                            "cold_shelf_days",
+                            pool.cold_shelf_days,
+                            0,
+                            u32::MAX,
+                        ),
+                        (
+                            "Wake before playback (minutes)",
+                            "habit_lead_minutes",
+                            pool.habit_lead_minutes.into(),
+                            1,
+                            60,
+                        ),
+                        (
+                            "Wait for a drive to wake (seconds)",
+                            "fuse.wake_timeout_seconds",
+                            pool.fuse.wake_timeout_seconds,
+                            1,
+                            u32::MAX,
+                        ),
+                        (
+                            "File check speed (MB/s)",
+                            "scrub.rate_mbps",
+                            pool.scrub.rate_mbps,
+                            1,
+                            u32::MAX,
+                        ),
+                        (
+                            "Check all files every (days)",
+                            "scrub.cycle_days",
+                            pool.scrub.cycle_days,
+                            1,
+                            u32::MAX,
+                        ),
+                        (
+                            "Resume checks after playback (seconds)",
+                            "scrub.idle_grace_seconds",
+                            pool.scrub.idle_grace_seconds,
+                            1,
+                            u32::MAX,
+                        ),
+                    ] {
+                        ui.horizontal_wrapped(|ui| {
+                            if ui
+                                .add(DragValue::new(&mut value).range(min..=max))
+                                .changed()
+                            {
+                                model::edit_value(&mut self.draft, key, i64::from(value));
+                            }
+                            ui.label(label);
+                        });
+                    }
+                });
+            }
+            if let Err(e) = parsed {
+                problem(
+                    ui,
+                    &Message::error("Some settings need correcting", format!("{e:#}")),
                 );
+                if self.page != Page::Files && ui.button("Edit settings file").clicked() {
+                    self.go(Page::Files);
+                }
+            }
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .add_enabled(self.dirty() && valid, primary("Save settings"))
+                    .on_hover_text("Ctrl+S")
+                    .clicked()
+                {
+                    self.start(ui.ctx(), Action::Save(self.draft.clone()));
+                }
+                if ui
+                    .add_enabled(self.dirty(), Button::new("Discard edits"))
+                    .clicked()
+                {
+                    self.draft = original;
+                }
+                if self.dirty() {
+                    caption(ui, "Changes haven’t been saved yet.");
+                }
             });
         });
     }

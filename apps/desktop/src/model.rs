@@ -1,4 +1,5 @@
 //! Data requests and mutations. Only the background workers touch devices and SQLite.
+use crate::summary::{Finding, Message, quantity};
 use anyhow::{Context, Result, ensure};
 use hddctl::{
     anilist, audit,
@@ -119,6 +120,7 @@ impl Monitor {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Section {
+    All,
     Missing,
     Duplicates,
     Broken,
@@ -128,21 +130,21 @@ pub enum Section {
 }
 
 impl Section {
-    pub const ALL: [Self; 6] = [
+    pub const CHECKS: [Self; 6] = [
+        Self::All,
         Self::Missing,
         Self::Duplicates,
         Self::Broken,
         Self::Upgrades,
         Self::Storage,
-        Self::Counts,
     ];
 
     fn options(self) -> audit::Options {
         audit::Options {
-            missing: self == Self::Missing,
-            duplicates: self == Self::Duplicates,
-            broken: self == Self::Broken,
-            upgrades: self == Self::Upgrades,
+            missing: matches!(self, Self::All | Self::Missing),
+            duplicates: matches!(self, Self::All | Self::Duplicates),
+            broken: matches!(self, Self::All | Self::Broken),
+            upgrades: matches!(self, Self::All | Self::Upgrades),
             storage: self == Self::Storage,
             ..Default::default()
         }
@@ -174,7 +176,7 @@ pub enum Data {
     Files(Vec<Hit>),
     Findings {
         notices: String,
-        shows: Vec<(String, String)>,
+        shows: Vec<Finding>,
     },
     Counts(Vec<CountEntry>, String),
     Maintenance {
@@ -183,6 +185,7 @@ pub enum Data {
     },
     Encryption(Vec<(String, String)>),
     Text(String),
+    Plan(String, usize),
     Wake(Arc<Preview>),
 }
 
@@ -197,6 +200,7 @@ impl Query {
         let pool = config.unchanged()?;
         let catalog = || Catalog::open_read_only(&pool.catalog);
         Ok(match self {
+            Self::Shows if !pool.catalog.try_exists()? => Data::Shows(Vec::new()),
             Self::Shows => Data::Shows(catalog()?.catalog_shows()?),
             Self::Files(query) => {
                 let mut hits = catalog()?.lookup(query)?;
@@ -215,8 +219,7 @@ impl Query {
                 let notices = capture(|out| Ok(result.write_notices(out)?))?;
                 let mut shows = Vec::new();
                 for show in result.shows {
-                    let details = capture(|out| Ok(show.write_details(out)?))?;
-                    shows.push((show.show, details));
+                    shows.push(Finding::read(show)?);
                 }
                 Data::Findings { notices, shows }
             }
@@ -245,7 +248,8 @@ impl Query {
                     pool.cold_shelf_days,
                     playback::unix_now()?,
                 )?;
-                Data::Text(pool::plan(&pool, &LinuxHost::default(), &cold)?.to_string())
+                let plan = pool::plan(&pool, &LinuxHost::default(), &cold)?;
+                Data::Plan(plan.to_string(), plan.actions.len())
             }
             Self::Wake(title) => {
                 let (drive, plan, _) =
@@ -272,51 +276,198 @@ pub enum Action {
     },
     Wake(Arc<Preview>),
     Sample,
+    UpdateShows,
+    Drive(String),
+    Setup {
+        text: String,
+        create: bool,
+    },
     Save(String),
 }
 
 impl Action {
-    pub fn run(self, config: &Config) -> Result<String> {
-        if let Self::Save(text) = self {
-            pool::save_config(&config.path, &config.text, &text)?;
-            return Ok("Settings saved. Restart running hddctl services to load changes.".into());
+    pub fn confirmation(&self) -> (&'static str, String) {
+        match self {
+            Self::Sample => (
+                "Check drive health",
+                "Check awake drives. If alerts are set up, hddctl may send a notification.".into(),
+            ),
+            Self::UpdateShows => (
+                "Update my shows",
+                "Update the list from awake drives. Your files stay where they are.".into(),
+            ),
+            Self::Count { title, season, episodes } => (
+                "Save episode count",
+                format!(
+                    "Use {} for season {season} of {title}? This replaces any previous count.",
+                    quantity((*episodes).into(), "episode")
+                ),
+            ),
+            Self::AniList { apply: false } => (
+                "Look up episode counts",
+                "Send show titles to AniList, an online anime directory, to preview episode counts. \
+                 Your saved counts won’t change.".into(),
+            ),
+            Self::AniList { apply: true } => (
+                "Use AniList counts",
+                "Look up shows again and save available totals. Your own counts take priority.".into(),
+            ),
+            Self::Wake(preview) => (
+                "Wake this drive",
+                format!("Make {} available for {}? This may unlock the drive and change \
+                         which folders are available.", preview.name, preview.title),
+            ),
+            Self::Drive(name) => (
+                "Wake this drive",
+                format!("Wake {name} and make its files available? This may unlock the drive \
+                         and change which folders are available."),
+            ),
+            Self::Setup { .. } => (
+                "Save drive choices",
+                "Save these drives and folders? No files will be moved or disks erased.".into(),
+            ),
+            Self::Save(_) => (
+                "Save settings",
+                "Use these settings from now on? Restart running services to apply changes.".into(),
+            ),
         }
-        let _lock = matches!(self, Self::Wake(_))
+    }
+
+    pub fn run(self, config: &Config) -> Result<Message> {
+        match self {
+            Self::Save(text) => {
+                pool::save_config(&config.path, &config.text, &text)?;
+                return Ok(Message::new(
+                    "Settings saved",
+                    "Restart any running hddctl services to use the changes.",
+                ));
+            }
+            Self::Setup { text, create } => {
+                if create {
+                    crate::setup::create(&config.path, &text)?;
+                } else {
+                    pool::save_config(&config.path, &config.text, &text)?;
+                }
+                return Ok(Message::new(
+                    "Drive choices saved",
+                    "Once the drives are connected and their folders are available, choose Update my shows in Library.",
+                ));
+            }
+            _ => (),
+        }
+        let _lock = matches!(self, Self::Wake(_) | Self::Drive(_))
             .then(pool::lock_apply)
             .transpose()?;
         let pool = config.unchanged()?;
         match self {
-            Self::Sample => capture(|out| health::show(&pool, out)),
+            Self::UpdateShows => {
+                let output = capture(|out| hddctl::catalog::rescan(&pool, false, out))?;
+                let scanned = output
+                    .lines()
+                    .filter(|line| line.contains(": new "))
+                    .count();
+                let skipped = pool.drives.len().saturating_sub(scanned);
+                let title = if scanned == 0 {
+                    "No drives were ready"
+                } else {
+                    "Show list updated"
+                };
+                let checked = quantity(scanned as u64, "drive");
+                let body = if scanned == 0 {
+                    "Connect your drives and make sure their folders open, then try again. \
+                     Your saved list is unchanged."
+                        .into()
+                } else if skipped == 0 {
+                    format!("Checked {checked}. You can browse the updated list in My shows.")
+                } else {
+                    format!(
+                        "Checked {checked}. Kept the previous list for {}.",
+                        quantity(skipped as u64, "unavailable drive")
+                    )
+                };
+                Ok(Message::new(title, body).with_details(output))
+            }
+            Self::Sample => {
+                let output = capture(|out| health::show(&pool, out))?;
+                let body = if output.contains("  act  ") {
+                    "Back up your important files and review the warning in My drives."
+                } else if output.contains("  watch  ")
+                    || output.contains("unavailable")
+                    || !output.contains("[sampled]")
+                {
+                    "Some readings need attention or were unavailable. See My drives for each result."
+                } else {
+                    "No new warnings were reported by the drives we could check."
+                };
+                Ok(Message::new("Drive check finished", body).with_details(output))
+            }
             Self::Count {
                 title,
                 season,
                 episodes,
             } => {
                 Catalog::open_write(&pool.catalog)?.set_count(&title, season, episodes)?;
-                Ok(format!("Saved {title} S{season:02} · {episodes} expected"))
+                Ok(Message::new(
+                    "Episode count saved",
+                    format!("{title} now has {episodes} expected episodes in season {season}."),
+                ))
             }
-            Self::AniList { apply } => capture(|out| anilist::run(&pool.catalog, apply, out)),
+            Self::AniList { apply } => {
+                let output = capture(|out| anilist::run(&pool.catalog, apply, out))?;
+                let failed = output
+                    .lines()
+                    .filter(|line| line.starts_with("Failed "))
+                    .count();
+                let changed = output
+                    .lines()
+                    .filter(|line| line.starts_with(if apply { "Set " } else { "Would set " }))
+                    .count();
+                let mut body = if apply {
+                    format!("Updated {}.", quantity(changed as u64, "season"))
+                } else {
+                    format!(
+                        "Found new counts for {}. Review the details before saving.",
+                        quantity(changed as u64, "season")
+                    )
+                };
+                if failed > 0 {
+                    body.push_str(&format!(
+                        " Couldn’t look up {}.",
+                        quantity(failed as u64, "show")
+                    ));
+                }
+                Ok(Message::new("AniList results", body).with_details(output))
+            }
             Self::Wake(preview) => {
                 let db = Catalog::open_write(&pool.catalog)?;
-                let (drive, mounted) = pool::wake_show_checked(
+                let (drive, _) = pool::wake_show_checked(
                     &pool,
                     &mut LinuxHost::default(),
                     &db,
                     &preview.title,
                     Some((&preview.serial, &preview.plan)),
                 )?;
-                let state = if mounted {
-                    "Mounted"
-                } else {
-                    "Already mounted"
-                };
-                Ok(format!(
-                    "{state} {} at {}",
-                    drive.name,
-                    drive.mount.display()
+                Ok(Message::new(
+                    "Drive available",
+                    format!("You can find {} on {}.", preview.title, drive.name),
                 ))
             }
-            Self::Save(_) => unreachable!(),
+            Self::Drive(name) => {
+                use hddctl::pool::Host;
+                let drive = pool.drive(&name)?;
+                let mut host = LinuxHost::default();
+                let catalog = Catalog::open_write(&pool.catalog)?;
+                let devices = host.serial_disks()?;
+                let disk = pool::matching_disk(drive, &devices)?.context("Drive disconnected")?;
+                host.spin_up(disk)?;
+                pool::wake_drive(&pool, &mut host, drive)?;
+                catalog.set_shelved(&drive.serial, false)?;
+                Ok(Message::new(
+                    "Drive available",
+                    format!("{name} is ready to use."),
+                ))
+            }
+            Self::Save(_) | Self::Setup { .. } => unreachable!(),
         }
     }
 }
@@ -429,6 +580,8 @@ mount = "/mnt/disk"
     fn catalog_search_audits_and_manual_override_share_the_same_database() -> Result<()> {
         let (dir, config) = fixture()?;
         let pool = config.pool()?;
+        assert!(matches!(Query::Shows.run(&config)?, Data::Shows(shows) if shows.is_empty()));
+        assert!(!pool.catalog.exists());
         let files = dir.path().join("media");
         fs::create_dir(&files)?;
         fs::write(files.join("Frieren - 01.mkv"), "video")?;
@@ -461,6 +614,7 @@ mount = "/mnt/disk"
         assert_eq!(counts[0].source, CountSource::Manual);
         assert!(gaps.contains("7 expected"));
         for section in [
+            Section::All,
             Section::Missing,
             Section::Broken,
             Section::Storage,
@@ -470,6 +624,13 @@ mount = "/mnt/disk"
             let Data::Findings { shows, .. } = Query::Audit(section).run(&config)? else {
                 panic!()
             };
+            if matches!(section, Section::All | Section::Missing) {
+                assert_eq!(shows[0].missing, 6);
+                assert!(shows[0].description.contains("2–7"));
+            }
+            if matches!(section, Section::All | Section::Broken) {
+                assert!(shows[0].description.contains("may not play"));
+            }
             assert_eq!(
                 shows.is_empty(),
                 matches!(section, Section::Duplicates | Section::Upgrades),
