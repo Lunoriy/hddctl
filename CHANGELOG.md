@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.9.0 - 2026-12-22
+
+### Desktop app redesign
+
+- Add a Discord-style desktop interface with a navigation rail, plain-language pages and drive cards.
+- Add a first-run setup wizard and an add-a-disk flow for choosing drives and folders.
+- Add library checks for missing episodes and extra copies, episode counts with AniList lookups, wake-plan previews and preferences.
+- Refresh desktop screenshots and README captions for the new interface.
+
 ## 0.8.0 - 2026-12-21
 
 ### Native Linux desktop app
