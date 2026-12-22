@@ -60,13 +60,13 @@ hddctl --config /etc/hddctl/pool.toml plan
 
 ![Desktop dashboard](docs/images/gui-dashboard.png)
 
-*Pool dashboard with disk counts, awake and asleep totals, and all four drives with I/O history and SMART trend.*
+*Overview with drive health, awake and asleep totals, and quick actions for library checks, missing episodes and adding a disk.*
 
 ### Disks
 
 ![Desktop disk list](docs/images/gui-disks.png)
 
-*Disk list with awake or asleep state, temperature, free space, read and write activity, and SMART status.*
+*My drives with awake and asleep states, temperature, free space, health status and recent activity.*
 
 ### Library
 
@@ -78,31 +78,37 @@ hddctl --config /etc/hddctl/pool.toml plan
 
 ![Desktop audit](docs/images/gui-audit.png)
 
-*Audit findings for missing episodes, with the cold-shelf disk skipped.*
+*Library check with the Missing episodes filter, showing missing episode ranges for three shows.*
 
 ### Duplicates
 
 ![Desktop duplicates](docs/images/gui-duplicates.png)
 
-*Duplicate releases for one episode, with file paths, release groups and disks.*
+*Extra copies check for one episode, with both releases, file paths, groups and disks.*
 
 ### Counts and AniList gaps
 
 ![Desktop counts and gaps](docs/images/gui-anilist.png)
 
-*Expected episode counts, their sources and the gap report behind them.*
+*Episode counts with manual and AniList totals, lookup buttons and the saved count list.*
 
 ### Wake and plan
 
 ![Desktop wake and plan](docs/images/gui-wake-plan.png)
 
-*Wake and plan page with a read-only preview of the full pool plan.*
+*Wake a drive page with a show lookup and a read-only preview of the full pool plan.*
 
 ### Settings
 
 ![Desktop settings](docs/images/gui-settings.png)
 
-*Settings with common toggles and the raw TOML configuration.*
+*Preferences with playback toggles and timing and file-check settings.*
+
+### First-run setup
+
+![Desktop first-run setup](docs/images/gui-setup.png)
+
+*First-run wizard for choosing the drives that hold your shows.*
 
 ## Install
 
