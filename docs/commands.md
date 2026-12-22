@@ -2,30 +2,42 @@
 
 [Back to README](../README.md)
 
+Every command takes `--config FILE` (default `pool.toml`).
+
 | Command | What it does |
 | --- | --- |
 | `plan` | Compare `pool.toml` with the live disks and merged view. |
 | `apply` | Mount disks, update mergerfs, and set standby timers. Needs root. `--dry-run` prints the plan; `--prepare SERIAL` confirms formatting a new disk. |
 | `mount` | Mount the built-in FUSE pool. `--install-systemd [--config PATH]` writes and enables the systemd unit plus the nightly rescan timer when `[fuse] rescan_hour` is set; `--remove-systemd` disables and removes them. |
 | `catalog rescan [--full]` | Scan mounted branches into the catalog and print new, changed, and deleted files per disk. The default skips sleeping disks and keeps their catalog entries; `--full` wakes them first. |
+| `scan DRIVE` | Update the catalog from one configured drive's mount. |
 | `doctor` | Print a read-only checklist of configured disks, encryption, mergerfs, the pool mount, config errors, and data-disk catalog snapshots. Use sudo to inspect a root-only key file. |
 | `recover --from PATH` | Restore `pool.toml` and the catalog from a disk snapshot. Dry-run by default; `--yes` writes missing files, and `--force` overwrites existing ones. |
 | `encryption setup\|on\|off\|unlock\|lock` | Manage LUKS2 on the configured pool disks. Requires root and defaults to a dry run. |
-| `selftest [--yes] [standby [DRIVE] \| smart [DRIVE] \| fuse \| views \| sampler \| sleep-hold]` | Exercise disk standby, SMART, the built-in pool, views, sampling, and sleep hold with one status line per check. Needs root for hardware, loop, and FUSE checks; other checks print `skip` and the command exits zero. `--yes` confirms standby transitions. |
+| `selftest [--yes] [standby [DRIVE] \| smart [DRIVE] \| fuse [--size-bytes N] \| views \| sampler \| sleep-hold]` | Exercise disk standby, SMART, the built-in pool, views, sampling, and sleep hold with one status line per check. Needs root for hardware, loop, and FUSE checks; other checks print `skip` and the command exits zero. `--yes` confirms standby transitions. |
 | `watch` | Follow reads on the merged view and run playback tasks. `--play PATH` plays a file through the binge cache; `--player PROGRAM` sets the player (default `mpv`). |
-| `lose DRIVE` | Report what a disk failure would lose and write a dated re-download list. |
-| `intake event` / `intake confirm SERIAL` | Handle a new disk from udev and approve it. |
+| `lose DRIVE [--json]` | Report what a disk failure would lose and write a dated re-download list. |
+| `intake event [DEVICE]` / `intake confirm SERIAL` | Handle a new disk from udev and approve it. |
 | `scrub` | Check file hashes over the configured cycle with low I/O priority. `--once` runs one pass; `--status` prints the current state. |
+| `verify [PATH] [--disk DRIVE] [--all]` | Verify cataloged files against their BLAKE3 hashes. Sends an ntfy alert when changed bytes are found. |
 | `find TEXT` | Search titles, filenames, and release groups in the catalog. |
-| `audit` | Report anime library findings by show from the catalog. All checks run by default. Use any combination of `--missing`, `--duplicates`, `--broken`, `--upgrades`, and `--storage` to select checks. |
+| `dupes [--json]` | Find alternate releases of the same episode. |
+| `gaps [--json]` | List missing episodes by show and season. |
+| `set-count SHOW COUNT [--season N]` | Set a manual expected episode count for a show and season. |
+| `audit [--missing] [--duplicates] [--broken] [--upgrades] [--storage] [--fixable] [--json]` | Report anime library findings by show from the catalog. All checks run by default. |
 | `anilist sync [--apply]` | Look up cataloged shows on AniList and fill expected episode counts. Dry-run by default. |
-| `migrate` | Print a dry-run plan to move a mergerfs pool to the built-in pool. `--branches PATH,PATH` overrides the branch list read from `/proc/mounts`; `--json` writes JSON. `--apply --yes` moves shows one at a time through branch paths. `--resume` continues from the journal; `--rollback` restores recorded moves. |
+| `crc check [PATH] [--all] [--json]` | Check CRC32 tags in release filenames. |
+| `shelf list` | List shelved drives and their cataloged sizes. |
+| `wake SHOW` | Mount one disk that holds the specified show. |
+| `shelve DRIVE` | Remove a disk from the merged view and unmount it by request. |
+| `migrate [--dry-run] [--branches PATH,PATH] [--json]` | Print a dry-run plan to move a mergerfs pool to the built-in pool. `--branches` overrides the branch list read from `/proc/mounts`. |
+| `migrate --apply --yes` | Move shows one at a time through branch paths. `--resume` continues from the journal; `--rollback` restores recorded moves. |
 | `health` | Check SMART trends and send alerts to the configured ntfy topic. |
-| `wrapped` | Summarize a UTC year of reads, opens, binges, and unused shows. |
-| `views` | Build the symlink view tree (`--mount` serves it over FUSE). |
+| `fans [--output PATH]` | Write a fan2go sensor and curve stub, by default to `contrib/fan2go/fan2go.yaml`. |
+| `temp [--hottest]` | Print live or cached drive temperatures. |
+| `wrapped [--year YYYY] [--json]` | Summarize a UTC year of reads, opens, binges, and unused shows. |
+| `views [--mount]` | Build the symlink view tree (`--mount` serves it over FUSE). |
 | `tui` | Open the dashboard. |
-
-Also available: `scan`, `verify`, `dupes`, `gaps`, `set-count`, `crc check`, `shelf list`, `wake SHOW`, `shelve DRIVE`, `fans`, `temp`, `temp --hottest`.
 
 ## AniList expected counts
 

@@ -46,7 +46,7 @@ Snapshots refresh after catalog changes (`scan`, `catalog rescan`, FUSE writes),
 
 ## Encryption settings
 
-`[encryption]` supports `enabled` (default `false`) and `key_file` (default `/home/lunoriy/.config/hddctl/unlock.json`). Keep the key on the system SSD. Relative paths resolve beside `pool.toml`.
+`[encryption]` supports `enabled` (default `false`) and `key_file`. The default `key_file` is `/home/lunoriy/.config/hddctl/unlock.json`; set it to a path in your own home directory. Keep the key on the system SSD. Relative paths resolve beside `pool.toml`.
 
 ```json
 {"version": 1, "passphrases": {"default": "generated-passphrase", "SERIAL": "optional-disk-override"}}

@@ -1,6 +1,6 @@
 # hddctl
 
-hddctl manages a pool of anime hard drives on Linux. It mounts ext4 data disks, combines them with mergerfs, puts idle drives into standby, wakes only the disk that holds a show, and keeps a local catalog for searching the library, auditing missing episodes and duplicates, and tracking drive health. The same pool and catalog are available from the command line, a terminal dashboard, and a native desktop app.
+hddctl manages a pool of anime hard drives on Linux. It mounts ext4 data disks, puts idle drives into standby, wakes only the disk you need, and keeps a local catalog for searching the library, auditing missing episodes and duplicates, and tracking drive health. It ships its own FUSE pool and can plan the move from an existing mergerfs pool. The same pool and catalog are available from the command line, a terminal dashboard, and a native desktop app.
 
 ## Build
 
@@ -146,7 +146,8 @@ sudo install -Dm644 hddctl-desktop-0.9.0-x86_64/io.github.Lunoriy.hddctl.png /us
 - [Configuration](docs/config.md)
 - [Install](docs/install.md)
 - [Health and views](docs/health.md)
+- [Compatibility](docs/compatibility.md)
+- [Fault injection](docs/fault-injection.md)
 - [Desktop app](apps/desktop/README.md)
-- [Owner's notes](docs/owners-notes.md)
 
-GPL-2.0 — see [LICENSE](LICENSE).
+GPL-2.0. See [LICENSE](LICENSE).
