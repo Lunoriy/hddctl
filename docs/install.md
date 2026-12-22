@@ -4,7 +4,20 @@
 
 ## Build
 
-The release binary is `target/release/hddctl`. Add `--features fuse` to enable `mount` and `views --mount`.
+Rust 1.89 or newer is required. The release binary is `target/release/hddctl`. Add `--features fuse` to enable `mount` and `views --mount`.
+
+## Desktop app
+
+The native desktop app builds from `apps/desktop` and needs Rust 1.89 or newer. On Arch, install `base-devel`, `fontconfig`, `libglvnd`, `libxkbcommon-x11`, `wayland`, `libx11`, `libxcursor`, `libxi` and `libxrandr` with your OpenGL driver. Install `noto-fonts-cjk` for Japanese titles. AniList lookups use `curl`.
+
+```sh
+cargo build --release --locked --manifest-path apps/desktop/Cargo.toml
+sudo install -Dm755 apps/desktop/target/release/hddctl-gui /usr/local/bin/hddctl-gui
+sudo install -Dm644 apps/desktop/io.github.Lunoriy.hddctl.desktop /usr/local/share/applications/io.github.Lunoriy.hddctl.desktop
+sudo install -Dm644 apps/desktop/io.github.Lunoriy.hddctl.png /usr/local/share/icons/hicolor/128x128/apps/io.github.Lunoriy.hddctl.png
+```
+
+The desktop tarball on each release holds the same files plus `INSTALL.md`. See [Desktop app](../apps/desktop/README.md) for pages, shortcuts and first-run setup.
 
 ## Docker
 
@@ -30,7 +43,7 @@ npx hddctl --config /etc/hddctl/pool.toml plan
 
 ## Packages
 
-- AUR: `hddctl` tracks tagged releases, `hddctl-git` tracks `main`.
+- PKGBUILDs in `contrib/aur`: `hddctl` builds from tagged releases, `hddctl-git` builds from `main`.
 - GitHub releases include Linux x86_64 and aarch64 CLI binaries, the x86_64 desktop binary, the desktop tarball, source archives, `SHA256SUMS`, and its Sigstore bundle `SHA256SUMS.sigstore.json`.
 
 ## Verify a release
@@ -40,7 +53,7 @@ npx hddctl --config /etc/hddctl/pool.toml plan
 ```sh
 cosign verify-blob \
   --bundle SHA256SUMS.sigstore.json \
-  --certificate-identity-regexp '^https://github\.com/Lunoriy/hddctl/\.github/workflows/release\.yml@refs/tags/v.*$' \
+  --certificate-identity-regexp '^https://github\\.com/Lunoriy/hddctl/\\.github/workflows/release\\.yml@refs/tags/v.*$' \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com \
   SHA256SUMS
 ```

@@ -26,6 +26,10 @@ read_only = false
 hide_branches = true
 wake_on_open = true
 wake_timeout_seconds = 30
+# auto uses FUSE passthrough on kernel 6.9 or newer. off forces userspace I/O.
+passthrough = "auto"
+# Optional nightly catalog rescan hour, 0 to 23. Off when unset.
+# rescan_hour = 4
 
 [[drives]]
 name = "d1"
