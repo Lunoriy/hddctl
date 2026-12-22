@@ -53,7 +53,7 @@ npx hddctl --config /etc/hddctl/pool.toml plan
 ```sh
 cosign verify-blob \
   --bundle SHA256SUMS.sigstore.json \
-  --certificate-identity-regexp '^https://github\\.com/Lunoriy/hddctl/\\.github/workflows/release\\.yml@refs/tags/v.*$' \
+  --certificate-identity-regexp '^https://github\.com/Lunoriy/hddctl/\.github/workflows/release\.yml@refs/tags/v.*$' \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com \
   SHA256SUMS
 ```
