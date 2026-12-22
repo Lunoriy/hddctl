@@ -131,13 +131,13 @@ npx hddctl --config /etc/hddctl/pool.toml plan
 ### Release binaries and desktop app
 
 ```sh
-curl -LO https://github.com/Lunoriy/hddctl/releases/download/v0.8.0/hddctl-x86_64-unknown-linux-gnu
+curl -LO https://github.com/Lunoriy/hddctl/releases/download/v0.9.0/hddctl-x86_64-unknown-linux-gnu
 sudo install -Dm755 hddctl-x86_64-unknown-linux-gnu /usr/local/bin/hddctl
-curl -LO https://github.com/Lunoriy/hddctl/releases/download/v0.8.0/hddctl-desktop-0.8.0-x86_64.tar.gz
-tar -xzf hddctl-desktop-0.8.0-x86_64.tar.gz
-sudo install -Dm755 hddctl-desktop-0.8.0-x86_64/hddctl-gui /usr/local/bin/hddctl-gui
-sudo install -Dm644 hddctl-desktop-0.8.0-x86_64/io.github.Lunoriy.hddctl.desktop /usr/local/share/applications/io.github.Lunoriy.hddctl.desktop
-sudo install -Dm644 hddctl-desktop-0.8.0-x86_64/io.github.Lunoriy.hddctl.png /usr/local/share/icons/hicolor/128x128/apps/io.github.Lunoriy.hddctl.png
+curl -LO https://github.com/Lunoriy/hddctl/releases/download/v0.9.0/hddctl-desktop-0.9.0-x86_64.tar.gz
+tar -xzf hddctl-desktop-0.9.0-x86_64.tar.gz
+sudo install -Dm755 hddctl-desktop-0.9.0-x86_64/hddctl-gui /usr/local/bin/hddctl-gui
+sudo install -Dm644 hddctl-desktop-0.9.0-x86_64/io.github.Lunoriy.hddctl.desktop /usr/local/share/applications/io.github.Lunoriy.hddctl.desktop
+sudo install -Dm644 hddctl-desktop-0.9.0-x86_64/io.github.Lunoriy.hddctl.png /usr/local/share/icons/hicolor/128x128/apps/io.github.Lunoriy.hddctl.png
 ```
 
 ## Documentation
