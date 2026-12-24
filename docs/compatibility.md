@@ -4,6 +4,10 @@
 
 These notes cover the built-in FUSE pool with `[fuse] allocation = "show"`. They do not apply to a mergerfs mount.
 
+## Access for services
+
+Sonarr, qBittorrent and Jellyfin usually run as their own users. Set `[fuse] allow_other = true` when the pool is mounted by root or by the systemd unit. See [Configuration](config.md#fuse-settings).
+
 ## Sonarr
 
 Set the Sonarr root folder to the library path in the pool, such as `/pool/tv`. Set the qBittorrent download path to `/pool/downloads`. Both paths must be inside the same FUSE mount.

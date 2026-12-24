@@ -13,6 +13,13 @@ desktop_target_dir="${DESKTOP_TARGET_DIR:-apps/desktop/target}"
 name="hddctl-${version}"
 desktop_name="hddctl-desktop-${version}-x86_64"
 
+for target in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu; do
+    if grep -aqF "build hddctl with --features fuse to mount the pool" "$target_dir/$target/release/hddctl"; then
+        echo "$target binary was built without FUSE support" >&2
+        exit 1
+    fi
+done
+
 rm -rf "$dist"
 mkdir -p "$dist"
 install -Dm755 "$target_dir/x86_64-unknown-linux-gnu/release/hddctl" "$dist/hddctl-x86_64-unknown-linux-gnu"

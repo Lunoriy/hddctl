@@ -30,4 +30,4 @@ The dashboard also uses cached temperature readings for sleeping drives. It name
 
 `views` writes a symlink tree at the configured `views` path (default `views`). It groups files under `by-studio`, `by-season`, `unwatched`, and `by-quality`. It marks drives that are not mounted as unavailable in `catalog.json`. It refuses an output directory it does not own and paths that overlap the pool.
 
-`views --mount` needs a build with `--features fuse`. It serves the tree as a read-only FUSE mount. `views` refreshes the tree through a new generation directory and leaves real files alone.
+`views --mount` serves the tree as a read-only FUSE mount. `views` refreshes the tree through a new generation directory and leaves real files alone.

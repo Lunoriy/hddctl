@@ -81,9 +81,8 @@ impl PoolFs {
             options.read(read).write(write);
             options.truncate(flags & libc::O_TRUNC != 0);
             options.append(flags & libc::O_APPEND != 0);
-            if flags & libc::O_NOFOLLOW != 0 {
-                options.custom_flags(libc::O_NOFOLLOW);
-            }
+            // The catalog says this is a regular file, so a symlink here was swapped in behind it.
+            options.custom_flags(libc::O_NOFOLLOW);
             options.open(drive.root.join(relative)).map_err(|error| {
                 if error.kind() == io::ErrorKind::NotFound || !available() {
                     libc::EIO

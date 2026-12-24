@@ -10,11 +10,14 @@ license=('GPL-2.0-only')
 depends=('glibc')
 makedepends=('cargo' 'rust>=1.89')
 optdepends=(
+  'fuse3: built-in pool and mounted views'
   'mergerfs: merged pool view'
   'hdparm: spin state and standby timers'
   'e2fsprogs: ext4 formatting and checks'
   'util-linux: lsblk and mount helpers'
   'smartmontools: SMART health reports'
+  'cryptsetup: LUKS2 pool encryption'
+  'curl: AniList lookups and ntfy alerts'
 )
 options=('!lto')
 source=("$pkgname-$pkgver.tar.gz::$url/releases/download/v$pkgver/$pkgname-$pkgver.tar.gz")

@@ -64,9 +64,12 @@ fn on_off_preserve_config_and_support_inline_encryption_settings() -> Result<()>
         let enabled = fs::read_to_string(&path)?;
         let pool = Pool::load(&path)?;
         assert!(pool.encryption.enabled);
-        if input.contains("key_file") {
-            assert_eq!(pool.encryption.key_file, root.path().join("keys.json"));
-        }
+        let key_file = if input.contains("key_file") {
+            root.path().join("keys.json")
+        } else {
+            "/etc/hddctl/unlock.json".into()
+        };
+        assert_eq!(pool.encryption.key_file, key_file);
         assert!(enabled.starts_with("# library\nmerged = '/pool'"));
         set_enabled(&path, &enabled, false, true, &mut Vec::new())?;
         assert!(!Pool::load(&path)?.encryption.enabled);

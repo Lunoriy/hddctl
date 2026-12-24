@@ -7,6 +7,7 @@ license = "GPL-2.0-only"
 description = "Manage a sleeping JBOD anime library on Linux"
 
 [features]
+default = ["fuse"]
 fuse = ["dep:fuser"]
 test-faults = []
 

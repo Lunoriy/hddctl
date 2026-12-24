@@ -287,6 +287,9 @@ pub(super) fn mount(pool: &Pool) -> Result<()> {
     if layout.read_only {
         options.push(MountOption::RO);
     }
+    if pool.fuse.allow_other {
+        options.push(MountOption::AllowOther);
+    }
     let mut session = Session::new(filesystem, &pool.merged, &options).with_context(|| {
         format!(
             "mount FUSE pool at {} (requires /dev/fuse and a FUSE mount helper)",
