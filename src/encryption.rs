@@ -26,7 +26,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             enabled: false,
-            key_file: "/home/lunoriy/.config/hddctl/unlock.json".into(),
+            key_file: "/etc/hddctl/unlock.json".into(),
         }
     }
 }

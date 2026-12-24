@@ -495,3 +495,155 @@ fn fuse_pool_read_only_mount_rejects_writes() -> Result<()> {
     drop(device);
     Ok(())
 }
+
+/// Run a shell script as an unprivileged user with no supplementary groups.
+fn as_user(id: u32, script: &str, dir: &Path) -> Result<std::process::Output> {
+    Ok(Command::new("setpriv")
+        .args([format!("--reuid={id}"), format!("--regid={id}")])
+        .args(["--clear-groups", "sh", "-ec", script])
+        .current_dir(dir)
+        .output()?)
+}
+
+fn small_tmpfs(target: &Path, size: &str) -> Result<TmpfsGuard> {
+    fs::create_dir(target)?;
+    command_ok(
+        Command::new("mount")
+            .args(["-t", "tmpfs", "-o", &format!("size={size},mode=0755"), "tmpfs"])
+            .arg(target),
+    )?;
+    Ok(TmpfsGuard(target.to_owned()))
+}
+
+struct TmpfsGuard(PathBuf);
+
+impl Drop for TmpfsGuard {
+    fn drop(&mut self) {
+        let _ = Command::new("umount").arg(&self.0).status();
+    }
+}
+
+#[test]
+fn fuse_pool_allow_other_serves_users_with_their_own_ownership() -> Result<()> {
+    use std::os::unix::fs::{MetadataExt, chown, symlink};
+
+    let fuse_tool = fusermount();
+    // SAFETY: geteuid takes no arguments and has no memory preconditions.
+    let root_user = unsafe { libc::geteuid() } == 0;
+    let setpriv = Command::new("setpriv").arg("--version").output().is_ok();
+    if !root_user || !setpriv || !Path::new("/dev/fuse").exists() || fuse_tool.is_none() {
+        skip("requires root, setpriv, /dev/fuse, and fusermount3 or fusermount");
+        return Ok(());
+    }
+    if !cfg!(feature = "fuse") {
+        skip("hddctl was built without the fuse feature");
+        return Ok(());
+    }
+    let fuse_tool = fuse_tool.unwrap();
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    fs::set_permissions(root, fs::Permissions::from_mode(0o755))?;
+    let (d1, d2) = (root.join("d1"), root.join("d2"));
+    let _small = small_tmpfs(&d1, "8M")?;
+    let _large = small_tmpfs(&d2, "32M")?;
+    // tv exists only on the smaller disk, so a new show lands on the other one.
+    fs::create_dir(d1.join("tv"))?;
+    chown(d1.join("tv"), Some(1000), Some(1000))?;
+    fs::set_permissions(d1.join("tv"), fs::Permissions::from_mode(0o750))?;
+    let secret = root.join("secret");
+    fs::write(&secret, "root only")?;
+    fs::set_permissions(&secret, fs::Permissions::from_mode(0o600))?;
+
+    let config = root.join("pool.toml");
+    let merged = root.join("pool");
+    let base = format!(
+        "catalog = \"catalog.sqlite3\"\nmerged = \"{}\"\n[[drives]]\nname = \"d1\"\nserial = \"SHARED-1\"\nmount = \"{}\"\n[[drives]]\nname = \"d2\"\nserial = \"SHARED-2\"\nmount = \"{}\"\n",
+        merged.display(),
+        d1.display(),
+        d2.display()
+    );
+    let start = |allow_other: bool| -> Result<FuseCleanup<'_>> {
+        fs::write(
+            &config,
+            format!(
+                "{base}[fuse]\nenabled = true\nallocation = \"show\"\nallow_other = {allow_other}\n"
+            ),
+        )?;
+        let child = hddctl_command(root)
+            .args(["--config", config.to_str().unwrap(), "mount"])
+            .stderr(std::process::Stdio::piped())
+            .spawn()?;
+        let mut cleanup = FuseCleanup {
+            tool: &fuse_tool,
+            views: &merged,
+            child: Some(child),
+            mounted: true,
+        };
+        ensure!(wait_pool_mounted(&mut cleanup, &merged)?, "pool did not mount");
+        Ok(cleanup)
+    };
+
+    let mut cleanup = start(false)?;
+    ensure!(
+        !as_user(1000, "ls pool", root)?.status.success(),
+        "the default mount let another user in"
+    );
+    stop_pool_mount(&mut cleanup, &merged)?;
+
+    let mut cleanup = start(true)?;
+    let output = as_user(
+        1000,
+        "umask 022
+         mkdir pool/tv/Show
+         echo episode > pool/tv/Show/01.mkv
+         chmod 600 pool/tv/Show/01.mkv
+         ln -s 01.mkv pool/tv/Show/link
+         touch -d 2001-02-03T04:05:06Z pool/tv/Show/01.mkv
+         cat pool/tv/Show/link",
+        root,
+    )?;
+    ensure!(output.status.success(), "{}", output_text(&output));
+    let show = d2.join("tv/Show");
+    for path in [d2.join("tv"), show.clone(), show.join("01.mkv"), show.join("link")] {
+        let metadata = fs::symlink_metadata(&path)?;
+        ensure!(
+            (metadata.uid(), metadata.gid()) == (1000, 1000),
+            "{} belongs to {}:{}",
+            path.display(),
+            metadata.uid(),
+            metadata.gid()
+        );
+    }
+    assert_eq!(fs::metadata(d2.join("tv"))?.mode() & 0o7777, 0o750);
+    assert_eq!(fs::metadata(show.join("01.mkv"))?.mode() & 0o7777, 0o600);
+    assert_eq!(fs::metadata(show.join("01.mkv"))?.mtime(), 981_173_106);
+    assert_eq!(fs::metadata(merged.join("tv/Show/01.mkv"))?.mtime(), 981_173_106);
+
+    fs::set_permissions(merged.join("tv"), fs::Permissions::from_mode(0o755))?;
+    for script in [
+        "cat pool/tv/Show/01.mkv",
+        "chmod 666 pool/tv/Show/01.mkv",
+        "touch pool/tv/Show/new",
+        "rm -f pool/tv/Show/01.mkv",
+        "mkdir pool/other",
+    ] {
+        ensure!(
+            !as_user(1001, script, root)?.status.success(),
+            "another user could run: {script}"
+        );
+    }
+
+    // A file swapped for a symlink behind the pool must not expose or change its target.
+    fs::remove_file(show.join("01.mkv"))?;
+    symlink(&secret, show.join("01.mkv"))?;
+    for script in ["cat pool/tv/Show/01.mkv", "chmod 666 pool/tv/Show/01.mkv"] {
+        ensure!(
+            !as_user(1000, script, root)?.status.success(),
+            "followed a swapped symlink: {script}"
+        );
+    }
+    let _ = as_user(1000, "truncate -s 0 pool/tv/Show/01.mkv", root)?;
+    assert_eq!(fs::read(&secret)?, b"root only");
+    assert_eq!(fs::metadata(&secret)?.mode() & 0o7777, 0o600);
+    stop_pool_mount(&mut cleanup, &merged)
+}

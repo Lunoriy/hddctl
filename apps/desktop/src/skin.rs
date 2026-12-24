@@ -77,7 +77,7 @@ pub fn install(ctx: &Context) -> TextureHandle {
         v.extreme_bg_color = INK;
         v.faint_bg_color = Color32::from_white_alpha(12);
         v.selection.bg_fill = Color32::from_gray(85);
-        v.selection.stroke = Stroke::new(1., WHITE);
+        v.selection.stroke = Stroke::new(1_f32, WHITE);
         v.hyperlink_color = WHITE;
         v.warn_fg_color = WHITE;
         v.error_fg_color = WHITE;
@@ -93,7 +93,7 @@ pub fn install(ctx: &Context) -> TextureHandle {
             widget.corner_radius = CornerRadius::same(9);
             widget.bg_fill = Color32::from_gray(level);
             widget.weak_bg_fill = widget.bg_fill;
-            widget.bg_stroke = Stroke::new(1., if level > 55 { WHITE } else { EDGE });
+            widget.bg_stroke = Stroke::new(1_f32, if level > 55 { WHITE } else { EDGE });
             widget.fg_stroke.color = WHITE;
         }
     });
