@@ -52,6 +52,8 @@ pub struct FuseSettings {
     #[serde(default = "default_true")]
     pub hide_branches: bool,
     #[serde(default)]
+    pub allow_other: bool,
+    #[serde(default)]
     pub passthrough: PassthroughMode,
     #[serde(default)]
     pub wake_on_open: bool,
@@ -68,6 +70,7 @@ impl Default for FuseSettings {
             allocation: Allocation::MostFree,
             read_only: false,
             hide_branches: true,
+            allow_other: false,
             passthrough: PassthroughMode::Auto,
             wake_on_open: false,
             wake_timeout_seconds: default_wake_timeout_seconds(),

@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+- Build FUSE support by default. The 0.9.0 release binaries, Docker image, PKGBUILDs and npm launcher shipped without it, so `hddctl mount` and `views --mount` failed.
+- Add `[fuse] allow_other` so other users can reach a pool mounted by root or systemd. It is off by default.
+- Give files, folders and symlinks created through a root-mounted pool to the user who created them. Parent folders created on another disk keep the owner and mode of the visible folder.
+- Apply access and modification times set through the pool. They were ignored before.
+- Refuse to follow a symlink that replaced a cataloged file on a branch.
+- Refuse to package release binaries that lack FUSE support.
+- Change the default encryption `key_file` to `/etc/hddctl/unlock.json`. If you use encryption without setting `key_file`, set it to the previous path or move the key before upgrading.
+- Add `fuse3`, `cryptsetup` and `curl` to the Docker image and the PKGBUILD optional dependencies.
+- Correct the npm instructions: the package is not on the registry yet.
+
 ## 0.9.0 - 2026-12-22
 
 ### Desktop app redesign

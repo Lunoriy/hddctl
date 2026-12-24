@@ -79,13 +79,13 @@ impl Filesystem for PoolFs {
 
     fn symlink(
         &mut self,
-        _: &Request<'_>,
+        req: &Request<'_>,
         parent: u64,
         name: &OsStr,
         target: &Path,
         reply: ReplyEntry,
     ) {
-        self.symlink_inner(parent, name, target, reply);
+        self.symlink_inner(req, parent, name, target, reply);
     }
 
     fn mkdir(

@@ -4,7 +4,7 @@
 
 ## Build
 
-Rust 1.89 or newer is required. The release binary is `target/release/hddctl`. Add `--features fuse` to enable `mount` and `views --mount`.
+Rust 1.89 or newer is required. The release binary is `target/release/hddctl`. FUSE support for `mount` and `views --mount` is built in and needs `fusermount3` (package `fuse3`) at runtime. Use `--no-default-features` to build without it.
 
 ## Desktop app
 
@@ -33,12 +33,12 @@ The image runs `hddctl` as its entrypoint. Add `-it` for the dashboard and repla
 
 ## npx
 
-No install step is needed. The launcher runs on Node 18 or newer. It reads its version from the package, chooses the Linux x86_64 or arm64 binary, and fetches the binary and `SHA256SUMS` from the HTTPS release URL `https://github.com/Lunoriy/hddctl/releases/download/v<version>/`.
+The npm package is not on the npm registry yet. Run the launcher from a checkout. It runs on Node 18 or newer. It reads its version from the package, chooses the Linux x86_64 or arm64 binary, and fetches the binary and `SHA256SUMS` from the HTTPS release URL `https://github.com/Lunoriy/hddctl/releases/download/v<version>/`.
 
 Before it runs the binary or a cached copy, it checks the binary's SHA-256 against the `SHA256SUMS` entry for that asset and version. It refuses with a clear error if the entry is missing, the checksum does not match, or the platform is unsupported. The verified binary is cached in `~/.cache/hddctl` (or `HDDCTL_CACHE_DIR`).
 
 ```sh
-npx hddctl --config /etc/hddctl/pool.toml plan
+npx ./contrib/npm --config /etc/hddctl/pool.toml plan
 ```
 
 ## Packages

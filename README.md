@@ -8,7 +8,7 @@ hddctl manages a pool of anime hard drives on Linux. It mounts ext4 data disks, 
 cargo build --release
 ```
 
-Add `--features fuse` to enable `hddctl mount` and `views --mount`.
+`hddctl mount` and `views --mount` are included and need `fusermount3` at runtime.
 
 ## Plan example
 
@@ -124,8 +124,10 @@ docker run --rm -it --privileged --pid=host \
 
 ### npm
 
+From a checkout, the launcher downloads and verifies the matching release binary:
+
 ```sh
-npx hddctl --config /etc/hddctl/pool.toml plan
+npx ./contrib/npm --config /etc/hddctl/pool.toml plan
 ```
 
 ### Release binaries and desktop app
