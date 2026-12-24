@@ -13,7 +13,7 @@ LABEL org.opencontainers.image.title="hddctl" \
     org.opencontainers.image.source="https://github.com/Lunoriy/hddctl"
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
-        ca-certificates e2fsprogs hdparm mergerfs smartmontools util-linux \
+        ca-certificates cryptsetup-bin curl e2fsprogs fuse3 hdparm mergerfs smartmontools util-linux \
     && rm -rf /var/lib/apt/lists/* \
     && install -d /etc/hddctl
 COPY pool.example.toml /etc/hddctl/pool.toml

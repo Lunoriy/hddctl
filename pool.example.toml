@@ -24,6 +24,8 @@ enabled = false
 allocation = "show"
 read_only = false
 hide_branches = true
+# Let other users, such as Jellyfin or Sonarr, use a pool mounted by root.
+allow_other = false
 wake_on_open = true
 wake_timeout_seconds = 30
 # auto uses FUSE passthrough on kernel 6.9 or newer. off forces userspace I/O.

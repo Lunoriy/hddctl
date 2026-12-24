@@ -172,7 +172,7 @@ enum Command {
     },
     /// Write or refresh the virtual views from the local catalog.
     Views {
-        /// Serve the read-only FUSE mount in the foreground (requires the fuse feature).
+        /// Serve the read-only FUSE mount in the foreground.
         #[arg(long)]
         mount: bool,
     },

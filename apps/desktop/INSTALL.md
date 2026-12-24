@@ -8,6 +8,6 @@ sudo install -Dm644 io.github.Lunoriy.hddctl.desktop /usr/local/share/applicatio
 sudo install -Dm644 io.github.Lunoriy.hddctl.png /usr/local/share/icons/hicolor/128x128/apps/io.github.Lunoriy.hddctl.png
 ```
 
-Run `hddctl-gui`. It reads `./pool.toml` or `/etc/hddctl/pool.toml`.
-Configure the pool with the `hddctl` CLI first, or pass `--config PATH`.
+Run `hddctl-gui`. It reads `./pool.toml`, `~/.config/hddctl/pool.toml` or `/etc/hddctl/pool.toml`, in that order.
+The first-run wizard creates a config if none exists. Pass `--config PATH` to use another file.
 See the repository `apps/desktop/README.md` for runtime packages and notes.

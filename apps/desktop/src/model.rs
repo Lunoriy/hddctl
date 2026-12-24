@@ -239,8 +239,8 @@ impl Query {
                     dry_run: true,
                     ..Default::default()
                 };
-                migrate::run(&pool, &config.path, &options, out)?;
-                Ok(())
+                // A dry run reports refusals in its text and always exits successfully.
+                migrate::run(&pool, &config.path, &options, out).map(|_| ())
             })?),
             Self::Plan => {
                 let cold = Catalog::cold_serials(

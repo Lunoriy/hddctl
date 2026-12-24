@@ -41,6 +41,7 @@ fn ensure_parents(
     serial: &str,
     branch: usize,
     relative: &Path,
+    templates: &[CatalogNode],
 ) -> anyhow::Result<()> {
     let Some(parent) = relative.parent() else {
         return Ok(());
@@ -54,6 +55,13 @@ fn ensure_parents(
                 .mode(0o755)
                 .create(&path)
                 .map_err(|error| fuse_err(io_error(&error)))?;
+            // Match the folder already visible in the pool so its access does not change.
+            if let Some(node) = templates.iter().find(|node| node.path == current) {
+                match_directory(&path, node).map_err(|error| {
+                    let _ = fs::remove_dir(&path);
+                    fuse_err(io_error(&error))
+                })?;
+            }
         }
         let metadata = fs::symlink_metadata(&path).map_err(|error| fuse_err(io_error(&error)))?;
         node_upsert(
@@ -61,6 +69,102 @@ fn ensure_parents(
             serial,
             &CatalogNode::from_metadata(&current, &metadata, None),
         )?;
+    }
+    Ok(())
+}
+
+fn c_path(path: &Path) -> io::Result<CString> {
+    CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))
+}
+
+fn running_as_root() -> bool {
+    // SAFETY: geteuid takes no arguments and has no memory preconditions.
+    unsafe { libc::geteuid() == 0 }
+}
+
+fn lchown(path: &Path, uid: u32, gid: u32) -> io::Result<()> {
+    let path = c_path(path)?;
+    // SAFETY: path is a live C string.
+    if unsafe { libc::lchown(path.as_ptr(), uid, gid) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Change the mode without following a symlink at `path`.
+fn chmod(path: &Path, mode: u32) -> io::Result<()> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_PATH | libc::O_NOFOLLOW)
+        .open(path)?;
+    if file.metadata()?.file_type().is_symlink() {
+        return Err(io::Error::from_raw_os_error(libc::ELOOP));
+    }
+    fs::set_permissions(
+        format!("/proc/self/fd/{}", file.as_raw_fd()),
+        Permissions::from_mode(mode & 0o7777),
+    )
+}
+
+fn match_directory(path: &Path, node: &CatalogNode) -> io::Result<()> {
+    if running_as_root() {
+        lchown(path, node.uid, node.gid)?;
+        chmod(path, node.mode)?;
+    }
+    Ok(())
+}
+
+/// Give a new entry to the user who asked for it. A setgid parent keeps its group.
+fn own_new(path: &Path, uid: u32, gid: u32) -> io::Result<()> {
+    if !running_as_root() {
+        return Ok(());
+    }
+    let created = fs::symlink_metadata(path)?;
+    let parent = fs::symlink_metadata(path.parent().unwrap_or(Path::new("/")))?;
+    let gid = if parent.mode() & libc::S_ISGID != 0 {
+        parent.gid()
+    } else {
+        gid
+    };
+    if (created.uid(), created.gid()) != (uid, gid) {
+        lchown(path, uid, gid)?;
+    }
+    Ok(())
+}
+
+fn timespec(time: Option<TimeOrNow>) -> libc::timespec {
+    let (tv_sec, tv_nsec) = match time {
+        None => (0, libc::UTIME_OMIT),
+        Some(TimeOrNow::Now) => (0, libc::UTIME_NOW),
+        Some(TimeOrNow::SpecificTime(time)) => match time.duration_since(SystemTime::UNIX_EPOCH) {
+            Ok(after) => (after.as_secs() as i64, i64::from(after.subsec_nanos())),
+            Err(error) => {
+                let before = error.duration();
+                match i64::from(before.subsec_nanos()) {
+                    0 => (-(before.as_secs() as i64), 0),
+                    nanos => (-(before.as_secs() as i64) - 1, 1_000_000_000 - nanos),
+                }
+            }
+        },
+    };
+    libc::timespec { tv_sec, tv_nsec }
+}
+
+fn set_times(path: &Path, atime: Option<TimeOrNow>, mtime: Option<TimeOrNow>) -> io::Result<()> {
+    let path = c_path(path)?;
+    let times = [timespec(atime), timespec(mtime)];
+    // SAFETY: path is a live C string and times holds the two entries utimensat reads.
+    if unsafe {
+        libc::utimensat(
+            libc::AT_FDCWD,
+            path.as_ptr(),
+            times.as_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    } != 0
+    {
+        return Err(io::Error::last_os_error());
     }
     Ok(())
 }
@@ -122,6 +226,18 @@ fn refresh_header(
 }
 
 impl PoolFs {
+    /// Collect the visible parent folders before a transaction borrows the catalog.
+    fn parent_nodes(&self, relative: &Path) -> Vec<CatalogNode> {
+        relative
+            .ancestors()
+            .skip(1)
+            .filter(|path| !path.as_os_str().is_empty())
+            .filter_map(|path| self.find_node(path).ok())
+            .map(|(_, _, node)| node)
+            .filter(|node| node.kind == NodeKind::Directory)
+            .collect()
+    }
+
     fn refresh_snapshot(&self, serial: &str) {
         let Some(drive) = self.pool.drives.iter().find(|drive| drive.serial == serial) else {
             return;
@@ -383,7 +499,7 @@ impl PoolFs {
 
     pub(super) fn create_inner(
         &mut self,
-        _: &Request<'_>,
+        req: &Request<'_>,
         parent: u64,
         name: &OsStr,
         mode: u32,
@@ -461,10 +577,12 @@ impl PoolFs {
         let layout = self.layout.clone();
         let serial = self.drives[branch].serial.clone();
         let mapped_for_tx = mapped.clone();
+        let parents = self.parent_nodes(&mapped);
+        let (uid, gid) = (req.uid(), req.gid());
         let result =
             self.catalog
                 .with_transaction(|tx| -> anyhow::Result<(std::fs::File, CatalogNode)> {
-                    ensure_parents(tx, &layout, &serial, branch, &mapped_for_tx)?;
+                    ensure_parents(tx, &layout, &serial, branch, &mapped_for_tx, &parents)?;
                     let path = layout.branch_path(branch, &mapped_for_tx);
                     let mut options = OpenOptions::new();
                     options
@@ -475,6 +593,10 @@ impl PoolFs {
                     let file = options
                         .open(&path)
                         .map_err(|error| fuse_err(io_error(&error)))?;
+                    own_new(&path, uid, gid).map_err(|error| {
+                        let _ = fs::remove_file(&path);
+                        fuse_err(io_error(&error))
+                    })?;
                     let metadata = file
                         .metadata()
                         .map_err(|error| fuse_err(io_error(&error)))?;
@@ -516,8 +638,8 @@ impl PoolFs {
         uid: Option<u32>,
         gid: Option<u32>,
         size: Option<u64>,
-        _: Option<TimeOrNow>,
-        _: Option<TimeOrNow>,
+        atime: Option<TimeOrNow>,
+        mtime: Option<TimeOrNow>,
         _: Option<SystemTime>,
         fh: Option<u64>,
         _: Option<SystemTime>,
@@ -527,7 +649,12 @@ impl PoolFs {
         reply: ReplyAttr,
     ) {
         if self.layout.read_only
-            && (size.is_some() || mode.is_some() || uid.is_some() || gid.is_some())
+            && (size.is_some()
+                || mode.is_some()
+                || uid.is_some()
+                || gid.is_some()
+                || atime.is_some()
+                || mtime.is_some())
         {
             return reply.error(libc::EROFS);
         }
@@ -560,24 +687,22 @@ impl PoolFs {
                     } else {
                         OpenOptions::new()
                             .write(true)
+                            .custom_flags(libc::O_NOFOLLOW)
                             .open(&path)
                             .and_then(|file| file.set_len(size))
                     };
                     result.map_err(|error| fuse_err(io_error(&error)))?;
                 }
-                if let Some(mode) = mode {
-                    fs::set_permissions(&path, Permissions::from_mode(mode & 0o7777))
+                if uid.is_some() || gid.is_some() {
+                    lchown(&path, uid.unwrap_or(node.uid), gid.unwrap_or(node.gid))
                         .map_err(|error| fuse_err(io_error(&error)))?;
                 }
-                if uid.is_some() || gid.is_some() {
-                    let c_path = CString::new(path.as_os_str().as_bytes())
-                        .map_err(|_| fuse_err(libc::EINVAL))?;
-                    let owner = uid.unwrap_or(node.uid);
-                    let group = gid.unwrap_or(node.gid);
-                    // SAFETY: c_path is a live C string.
-                    if unsafe { libc::chown(c_path.as_ptr(), owner, group) } != 0 {
-                        return Err(fuse_err(io_error(&io::Error::last_os_error())));
-                    }
+                // chown clears setuid and setgid, so apply the mode after it.
+                if let Some(mode) = mode {
+                    chmod(&path, mode).map_err(|error| fuse_err(io_error(&error)))?;
+                }
+                if atime.is_some() || mtime.is_some() {
+                    set_times(&path, atime, mtime).map_err(|error| fuse_err(io_error(&error)))?;
                 }
                 let metadata =
                     fs::symlink_metadata(&path).map_err(|error| fuse_err(io_error(&error)))?;
@@ -685,7 +810,7 @@ impl PoolFs {
 
     pub(super) fn mkdir_inner(
         &mut self,
-        _: &Request<'_>,
+        req: &Request<'_>,
         parent: u64,
         name: &OsStr,
         mode: u32,
@@ -722,15 +847,21 @@ impl PoolFs {
         let layout = self.layout.clone();
         let serial = self.drives[branch].serial.clone();
         let mapped_for_tx = mapped.clone();
+        let parents = self.parent_nodes(&mapped);
+        let (uid, gid) = (req.uid(), req.gid());
         let result = self
             .catalog
             .with_transaction(|tx| -> anyhow::Result<CatalogNode> {
-                ensure_parents(tx, &layout, &serial, branch, &mapped_for_tx)?;
+                ensure_parents(tx, &layout, &serial, branch, &mapped_for_tx, &parents)?;
                 let path = layout.branch_path(branch, &mapped_for_tx);
                 fs::DirBuilder::new()
                     .mode((mode & 0o7777) & !umask)
                     .create(&path)
                     .map_err(|error| fuse_err(io_error(&error)))?;
+                own_new(&path, uid, gid).map_err(|error| {
+                    let _ = fs::remove_dir(&path);
+                    fuse_err(io_error(&error))
+                })?;
                 let metadata =
                     fs::symlink_metadata(&path).map_err(|error| fuse_err(io_error(&error)))?;
                 let node = CatalogNode::from_metadata(&mapped_for_tx, &metadata, None);
@@ -752,6 +883,7 @@ impl PoolFs {
 
     pub(super) fn symlink_inner(
         &mut self,
+        req: &Request<'_>,
         parent: u64,
         name: &OsStr,
         target: &Path,
@@ -784,13 +916,19 @@ impl PoolFs {
         let layout = self.layout.clone();
         let serial = self.drives[branch].serial.clone();
         let mapped_for_tx = mapped.clone();
+        let parents = self.parent_nodes(&mapped);
+        let (uid, gid) = (req.uid(), req.gid());
         let target = target.to_owned();
         let result = self
             .catalog
             .with_transaction(|tx| -> anyhow::Result<CatalogNode> {
-                ensure_parents(tx, &layout, &serial, branch, &mapped_for_tx)?;
+                ensure_parents(tx, &layout, &serial, branch, &mapped_for_tx, &parents)?;
                 let path = layout.branch_path(branch, &mapped_for_tx);
                 symlink(&target, &path).map_err(|error| fuse_err(io_error(&error)))?;
+                own_new(&path, uid, gid).map_err(|error| {
+                    let _ = fs::remove_file(&path);
+                    fuse_err(io_error(&error))
+                })?;
                 let metadata =
                     fs::symlink_metadata(&path).map_err(|error| fuse_err(io_error(&error)))?;
                 let node = CatalogNode::from_metadata(&mapped_for_tx, &metadata, Some(&target));
@@ -1099,12 +1237,13 @@ impl PoolFs {
         let serial = self.drives[branch].serial.clone();
         let mapped_for_tx = mapped.clone();
         let destination_for_tx = destination_relative.clone();
+        let parents = self.parent_nodes(&destination_relative);
         if let Err(error) = fault::check("rename") {
             let code = io_error(&error);
             return reply.error(self.note_branch_error(branch, code, "rename failed"));
         }
         let result = self.catalog.with_transaction(|tx| -> anyhow::Result<()> {
-            ensure_parents(tx, &layout, &serial, branch, &destination_for_tx)?;
+            ensure_parents(tx, &layout, &serial, branch, &destination_for_tx, &parents)?;
             let from = layout.branch_path(branch, &mapped_for_tx);
             let to = layout.branch_path(branch, &destination_for_tx);
             let old_nodes = all_nodes(tx, &serial)?;
