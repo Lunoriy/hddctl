@@ -21,7 +21,7 @@ optdepends=(
 )
 options=('!lto')
 source=("$pkgname-$pkgver.tar.gz::$url/releases/download/v$pkgver/$pkgname-$pkgver.tar.gz")
-sha256sums=('6d274355cd05ffaa17db95582b661dce92f7d5685a8f13a1fb0aab2ad94b7cdb')
+sha256sums=('00013cae584fc7727b8d3fafaddf86ecd125c7be6319460da6a923e600f725aa')
 
 build() {
   cd "$srcdir/$pkgname-$pkgver"
