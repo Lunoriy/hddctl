@@ -1,7 +1,7 @@
 # Maintainer: Lunoriy <297418407+Lunoriy@users.noreply.github.com>
 
 pkgname=hddctl-git
-pkgver=0.9.0
+pkgver=0.10.0
 pkgrel=1
 pkgdesc="Manage a sleeping JBOD anime library on Linux (git)"
 arch=('x86_64' 'aarch64')
@@ -28,7 +28,7 @@ sha256sums=('SKIP')
 pkgver() {
   cd "$srcdir/hddctl"
   git describe --long --tags --abbrev=7 2>/dev/null | sed 's/^v//;s/\([^-]*-g\)/r\1/;s/-/./g' ||
-    printf '0.9.0.r%s.g%s' "$(git rev-list --count HEAD)" "$(git rev-parse --short=7 HEAD)"
+    printf '0.10.0.r%s.g%s' "$(git rev-list --count HEAD)" "$(git rev-parse --short=7 HEAD)"
 }
 
 build() {

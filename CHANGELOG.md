@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.10.0 - 2026-12-24
+
+### Working mounts and shared access
 
 - Build FUSE support by default. The 0.9.0 release binaries, Docker image, PKGBUILDs and npm launcher shipped without it, so `hddctl mount` and `views --mount` failed.
 - Add `[fuse] allow_other` so other users can reach a pool mounted by root or systemd. It is off by default.
